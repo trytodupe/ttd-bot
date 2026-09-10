@@ -20,6 +20,7 @@ if str(PLUGIN_DIR) not in sys.path:
 
 from src.plugins._reaction_catalog import (  # noqa: E402
     ENABLED_RANDOM_REACTIONS,
+    find_reaction,
     TYPE_1_REACTIONS,
 )
 
@@ -69,11 +70,66 @@ async def test_handle_uses_only_the_shared_type_1_pool(
 
     monkeypatch.setattr(module.random, "choice", choose)
 
-    await module.handle(FakeBot(), SimpleNamespace(message_id=123))
+    await module.handle(
+        FakeBot(), SimpleNamespace(message_id=123, get_user_id=lambda: "42")
+    )
 
     assert calls == [
         (
             "set_msg_emoji_like",
             {"message_id": 123, "emoji_id": "193"},
+        )
+    ]
+
+
+def test_find_reaction_accepts_unicode_variation_selector() -> None:
+    reaction = find_reaction("㊗️")
+
+    assert reaction is not None
+    assert reaction.reaction_id == "12951"
+    assert find_reaction("㊗").reaction_id == "12951"
+    assert find_reaction("12951").reaction_id == "12951"
+
+
+def test_fixed_reaction_storage_round_trips(tmp_path, auto_react_module) -> None:
+    fixed_reaction_storage = type(auto_react_module.fixed_reaction_storage)
+    file_path = tmp_path / "fixed_reactions.json"
+    storage = fixed_reaction_storage(file_path)
+
+    assert storage.set_reaction("42", "12951") is True
+    assert storage.get_reaction("42") == "12951"
+    assert fixed_reaction_storage(file_path).get_reaction("42") == "12951"
+    assert storage.remove_reaction("42") is True
+    assert storage.get_reaction("42") is None
+
+
+@pytest.mark.asyncio
+async def test_handle_prefers_fixed_reaction(auto_react_module, monkeypatch) -> None:
+    module = auto_react_module
+    calls: list[tuple[str, dict]] = []
+
+    class FakeBot:
+        async def call_api(self, api: str, **data) -> None:
+            calls.append((api, data))
+
+    monkeypatch.setattr(
+        module.fixed_reaction_storage,
+        "get_reaction",
+        lambda user_id: "12951",
+    )
+    monkeypatch.setattr(
+        module.random,
+        "choice",
+        lambda population: pytest.fail("fixed reaction should skip random choice"),
+    )
+
+    await module.handle(
+        FakeBot(), SimpleNamespace(message_id=456, get_user_id=lambda: "42")
+    )
+
+    assert calls == [
+        (
+            "set_msg_emoji_like",
+            {"message_id": 456, "emoji_id": "12951"},
         )
     ]

@@ -51,7 +51,12 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
         description="对指定用户的消息自动添加表情回应。",
         providers=("auto_react",),
         visibility="admin",
-        commands=("ttd react add <QQ号>", "ttd react remove <QQ号>"),
+        commands=(
+            "ttd react add <QQ号>",
+            "ttd react remove <QQ号>",
+            "ttd react set <QQ号> <表情或ID>",
+            "ttd react unset <QQ号>",
+        ),
     ),
     FeatureDoc(
         key="chat",

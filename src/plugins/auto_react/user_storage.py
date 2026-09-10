@@ -91,3 +91,71 @@ class UserStorage:
         """清空所有用户ID"""
         self._users.clear()
         self._save()
+
+
+class FixedReactionStorage:
+    """Persistent mapping from user IDs to reaction IDs."""
+
+    def __init__(self, file_path: Path):
+        self.file_path = file_path
+        self._reactions: dict[str, str] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.file_path.exists():
+            return
+
+        try:
+            with self.file_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (json.JSONDecodeError, OSError):
+            return
+
+        if isinstance(data, dict) and isinstance(data.get("reactions"), dict):
+            data = data["reactions"]
+        if not isinstance(data, dict):
+            return
+
+        self._reactions = {
+            str(user_id): str(reaction_id)
+            for user_id, reaction_id in data.items()
+            if str(user_id).strip() and str(reaction_id).strip()
+        }
+
+    def _save(self) -> None:
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.file_path.open("w", encoding="utf-8") as handle:
+            json.dump(
+                {"reactions": dict(sorted(self._reactions.items()))},
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    def set_reaction(self, user_id: str, reaction_id: str) -> bool:
+        normalized_user_id = str(user_id).strip()
+        normalized_reaction_id = str(reaction_id).strip()
+        if not normalized_user_id or not normalized_reaction_id:
+            raise ValueError("Invalid fixed reaction")
+
+        if self._reactions.get(normalized_user_id) == normalized_reaction_id:
+            return False
+
+        self._reactions[normalized_user_id] = normalized_reaction_id
+        self._save()
+        return True
+
+    def remove_reaction(self, user_id: str) -> bool:
+        normalized_user_id = str(user_id).strip()
+        if normalized_user_id not in self._reactions:
+            return False
+
+        self._reactions.pop(normalized_user_id)
+        self._save()
+        return True
+
+    def get_reaction(self, user_id: str) -> str | None:
+        return self._reactions.get(str(user_id).strip())
+
+    def get_all_reactions(self) -> dict[str, str]:
+        return self._reactions.copy()

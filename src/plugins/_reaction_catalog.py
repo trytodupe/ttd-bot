@@ -111,5 +111,32 @@ TYPE_2_REACTIONS: tuple[ReactionChoice, ...] = tuple(
     for reaction_id in _TYPE_2_IDS
 )
 
+
+ALL_REACTIONS: tuple[ReactionChoice, ...] = TYPE_1_REACTIONS + TYPE_2_REACTIONS
+REACTIONS_BY_ID: dict[str, ReactionChoice] = {
+    reaction.reaction_id: reaction for reaction in ALL_REACTIONS
+}
+_VARIATION_SELECTOR_TABLE = str.maketrans("", "", "\ufe0e\ufe0f")
+
+
+def find_reaction(value: str) -> ReactionChoice | None:
+    """Resolve a configured reaction by protocol ID or display character."""
+    token = str(value).strip()
+    reaction = REACTIONS_BY_ID.get(token)
+    if reaction is not None:
+        return reaction
+
+    normalized = token.translate(_VARIATION_SELECTOR_TABLE)
+    return next(
+        (
+            reaction
+            for reaction in ALL_REACTIONS
+            if reaction.display_text.translate(_VARIATION_SELECTOR_TABLE)
+            == normalized
+        ),
+        None,
+    )
+
+
 # Change this single pool when type 2 is ready for production use.
 ENABLED_RANDOM_REACTIONS: tuple[ReactionChoice, ...] = TYPE_1_REACTIONS
