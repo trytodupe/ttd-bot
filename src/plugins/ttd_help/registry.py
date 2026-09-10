@@ -48,7 +48,7 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
     FeatureDoc(
         key="react",
         title="自动回应",
-        description="对指定用户的消息自动添加表情回应。",
+        description="对指定用户的最新消息持续轮换表情回应。",
         providers=("auto_react",),
         visibility="admin",
         commands=(
@@ -56,6 +56,8 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
             "ttd react remove <QQ号>",
             "ttd react set <QQ号> <表情或ID>",
             "ttd react unset <QQ号>",
+            "ttd react loop add <QQ号>",
+            "ttd react loop remove <QQ号>",
         ),
     ),
     FeatureDoc(
