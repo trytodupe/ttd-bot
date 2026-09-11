@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import nonebot
 import pytest
-from nonebot.adapters.onebot.v11 import Adapter
+from nonebot.adapters.onebot.v11 import Adapter, Message, MessageSegment
 from nonebot.plugin import get_plugin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +66,7 @@ async def test_normal_handle_reacts_once(auto_react_module, monkeypatch) -> None
         "get_reaction",
         lambda user_id: None,
     )
+    monkeypatch.setattr(module.random, "random", lambda: 0.04)
     monkeypatch.setattr(module.random, "choice", lambda population: selected)
 
     await module.handle(
@@ -78,6 +79,30 @@ async def test_normal_handle_reacts_once(auto_react_module, monkeypatch) -> None
             {"message_id": 123, "emoji_id": "193", "set": True},
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_normal_handle_skips_when_probability_does_not_hit(
+    auto_react_module, monkeypatch
+) -> None:
+    module = auto_react_module
+    calls: list[tuple[str, dict]] = []
+
+    class FakeBot:
+        async def call_api(self, api: str, **data) -> None:
+            calls.append((api, data))
+
+    monkeypatch.setattr(module.random, "random", lambda: 0.05)
+
+    await module.handle(
+        FakeBot(), SimpleNamespace(message_id=124, get_user_id=lambda: "42")
+    )
+
+    assert calls == []
+
+
+def test_normal_reaction_probability_is_five_percent(auto_react_module) -> None:
+    assert auto_react_module.NORMAL_REACTION_PROBABILITY == 0.05
 
 
 @pytest.mark.asyncio
@@ -115,6 +140,16 @@ def test_find_reaction_accepts_unicode_variation_selector() -> None:
     assert reaction.reaction_id == "12951"
     assert find_reaction("㊗").reaction_id == "12951"
     assert find_reaction("12951").reaction_id == "12951"
+
+
+def test_parse_set_args_accepts_qq_face_segment(auto_react_module) -> None:
+    args = Message("2431920182 ") + MessageSegment.face(352)
+
+    assert auto_react_module._parse_set_args(args) == ("2431920182", "352")
+
+
+def test_loop_operation_delay_is_three_seconds(auto_react_module) -> None:
+    assert auto_react_module.REACTION_OPERATION_DELAY_SECONDS == 3.0
 
 
 def test_fixed_reaction_storage_round_trips(tmp_path, auto_react_module) -> None:

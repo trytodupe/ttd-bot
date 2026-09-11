@@ -48,7 +48,7 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
     FeatureDoc(
         key="react",
         title="自动回应",
-        description="对指定用户的最新消息持续轮换表情回应。",
+        description="普通模式以 5% 概率回应；轮转模式持续轮换表情。",
         providers=("auto_react",),
         visibility="admin",
         commands=(

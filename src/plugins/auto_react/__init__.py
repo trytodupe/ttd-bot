@@ -41,8 +41,9 @@ class _ReactionSession:
 _reaction_sessions: dict[str, _ReactionSession] = {}
 _reaction_tasks: set[asyncio.Task[None]] = set()
 _reaction_sessions_lock = asyncio.Lock()
-REACTION_OPERATION_DELAY_SECONDS = 0.5
+REACTION_OPERATION_DELAY_SECONDS = 3.0
 REACTION_CYCLE_DELAY_SECONDS = 1.0
+NORMAL_REACTION_PROBABILITY = 0.05
 
 
 __plugin_meta__ = PluginMetadata(
@@ -75,6 +76,9 @@ loop_matcher = on_message(
 
 @matcher.handle()
 async def handle(bot: Bot, event: GroupMessageEvent):
+    if random.random() >= NORMAL_REACTION_PROBABILITY:
+        return
+
     try:
         fixed_reaction_id = fixed_reaction_storage.get_reaction(event.get_user_id())
         reaction = find_reaction(fixed_reaction_id) if fixed_reaction_id else None
@@ -98,6 +102,23 @@ async def _session_is_current(session: _ReactionSession) -> bool:
 
 def _reaction_candidates() -> tuple[ReactionChoice, ...]:
     return ENABLED_RANDOM_REACTIONS
+
+
+def _parse_set_args(args: Message) -> tuple[str, str] | None:
+    plain_text_parts = args.extract_plain_text().strip().split(maxsplit=1)
+    if len(plain_text_parts) == 2:
+        return plain_text_parts[0], plain_text_parts[1]
+    if len(plain_text_parts) != 1:
+        return None
+
+    face_ids = [
+        str(segment.data.get("id", "")).strip()
+        for segment in args
+        if segment.type == "face" and str(segment.data.get("id", "")).strip()
+    ]
+    if len(face_ids) != 1:
+        return None
+    return plain_text_parts[0], face_ids[0]
 
 
 async def _fill_message(
@@ -269,11 +290,11 @@ async def handle_remove(event: MessageEvent, args: Message = CommandArg()):
 
 @set_cmd.handle()
 async def handle_set(event: MessageEvent, args: Message = CommandArg()):
-    parts = args.extract_plain_text().strip().split(maxsplit=1)
-    if len(parts) != 2:
+    parsed_args = _parse_set_args(args)
+    if parsed_args is None:
         await set_cmd.finish("[!] 用法：ttd react set <QQ号> <表情或ID>")
 
-    user_id, reaction_input = parts
+    user_id, reaction_input = parsed_args
     if not user_id.isdigit():
         await set_cmd.finish("[!] 用户ID 应该只包含数字")
     if loop_user_storage.has_user(user_id):
