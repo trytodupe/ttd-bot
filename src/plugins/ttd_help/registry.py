@@ -132,6 +132,13 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
         commands=("qm <osu! 用户名>", "quickmatch <osu! 用户名>"),
     ),
     FeatureDoc(
+        key="sv2",
+        title="osu! ScoreV2 查询",
+        description="查询 osu! 玩家自 2022-11 起的 ScoreV2 playcount 和占比。",
+        providers=("scorev2_query",),
+        commands=("ttd sv2 <osu! 用户名>",),
+    ),
+    FeatureDoc(
         key="status",
         title="服务器状态",
         description="查看机器人所在服务器状态。",
