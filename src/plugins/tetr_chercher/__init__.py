@@ -17,6 +17,7 @@ from nonebot.rule import to_me
 
 from .config import Config
 from .history_storage import HistoryStorage
+from .query_errors import PLAYER_NOT_FOUND_NOTE, TetrQueryError, format_query_failure
 from .user_storage import UserStorage
 
 require("nonebot_plugin_apscheduler")
@@ -151,10 +152,71 @@ def _coerce_int(value: Any, default: int = 0) -> int:
         return default
 
 
-async def fetch_user_data(username: str) -> Optional[dict[str, Any]]:
+def _payload_error_reason(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+
+    error = payload.get("error")
+    if isinstance(error, dict):
+        for key in ("msg", "message", "detail"):
+            reason = error.get(key)
+            if isinstance(reason, str) and reason.strip():
+                return reason.strip()
+    elif isinstance(error, str) and error.strip():
+        return error.strip()
+
+    for key in ("message", "detail", "reason"):
+        reason = payload.get(key)
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+    return None
+
+
+def _is_user_not_found(reason: str | None) -> bool:
+    if not reason:
+        return False
+    lowered = reason.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "no such user",
+            "account no longer exists",
+            "user not found",
+            "用户不存在",
+        )
+    )
+
+
+def _failure_from_payload(payload: Any, status: int) -> TetrQueryError:
+    reason = _payload_error_reason(payload)
+    if status == 404 or _is_user_not_found(reason):
+        return TetrQueryError("user_not_found", reason or "玩家不存在或未注册。")
+    if status in (400, 422):
+        return TetrQueryError("invalid_request", reason or "用户名参数无效")
+    if status == 429:
+        return TetrQueryError("rate_limited", reason or "TETR.IO 接口限流，请稍后重试")
+    if status >= 500:
+        return TetrQueryError(
+            "service_error",
+            reason or f"TETR.IO 服务异常（HTTP {status}）",
+        )
+    if status >= 400:
+        return TetrQueryError("http_error", reason or f"TETR.IO 返回 HTTP {status}")
+    return TetrQueryError("api_error", reason or "TETR.IO 返回查询失败")
+
+
+def _failure_from_response(response: httpx.Response) -> TetrQueryError:
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    return _failure_from_payload(payload, response.status_code)
+
+
+async def fetch_user_data(username: str) -> dict[str, Any]:
     clean_name = username.strip().lower()
     if not clean_name:
-        return None
+        raise TetrQueryError("invalid_request", "用户名不能为空")
 
     url = f"https://ch.tetr.io/api/users/{clean_name}/summaries"
     headers = {
@@ -169,31 +231,50 @@ async def fetch_user_data(username: str) -> Optional[dict[str, Any]]:
         async with httpx.AsyncClient(proxy=PROXY, headers=headers, timeout=15.0) as client:
             resp = await client.get(url)
             if resp.status_code != 200:
-                return None
-            json_data = resp.json()
+                raise _failure_from_response(resp)
+            try:
+                json_data = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
 
-            info_url = f"https://ch.tetr.io/api/users/{clean_name}"
-            info_resp = await client.get(info_url)
             gametime_val = 0.0
-            if info_resp.status_code == 200:
-                info_json = info_resp.json()
-                if isinstance(info_json, dict) and info_json.get("success"):
-                    info_data = info_json.get("data")
-                    if isinstance(info_data, dict):
-                        gametime_val = _coerce_float(info_data.get("gametime", 0))
+            info_url = f"https://ch.tetr.io/api/users/{clean_name}"
+            try:
+                info_resp = await client.get(info_url)
+            except Exception as exc:
+                logger.warning(f"[Tetrio] playtime fetch failed: {exc}")
+            else:
+                if info_resp.status_code == 200:
+                    try:
+                        info_json = info_resp.json()
+                    except Exception as exc:
+                        logger.warning(f"[Tetrio] playtime response parse failed: {exc}")
+                    else:
+                        if isinstance(info_json, dict) and info_json.get("success"):
+                            info_data = info_json.get("data")
+                            if isinstance(info_data, dict):
+                                gametime_val = _coerce_float(info_data.get("gametime", 0))
+                else:
+                    logger.warning(
+                        f"[Tetrio] playtime fetch returned HTTP {info_resp.status_code}"
+                    )
 
-        if not isinstance(json_data, dict) or not json_data.get("success"):
-            return None
+        if not isinstance(json_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+        if not json_data.get("success"):
+            raise _failure_from_payload(json_data, 200)
 
         raw = json_data.get("data")
         if not isinstance(raw, dict):
-            return None
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
 
         mode_40l = raw.get("40l")
         record = mode_40l.get("record") if isinstance(mode_40l, dict) else None
         user_obj = record.get("user") if isinstance(record, dict) else None
         if not isinstance(user_obj, dict):
-            return None
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
 
         country_code = str(user_obj.get("country") or "??").upper()
         league_raw = raw.get("league")
@@ -237,9 +318,17 @@ async def fetch_user_data(username: str) -> Optional[dict[str, Any]]:
             "xp": xp_val,
             "playtime": gametime_val,
         }
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
     except Exception as exc:
-        logger.error(f"[Tetrio] data fetch failed: {exc}")
-        return None
+        logger.exception(f"[Tetrio] data fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> None:
@@ -254,9 +343,14 @@ async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> Non
         await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
         return
 
-    data = await fetch_user_data(username)
+    try:
+        data = await fetch_user_data(username)
+    except TetrQueryError as exc:
+        logger.warning(f"[Tetrio] query {username} failed ({exc.kind}): {exc.reason}")
+        await matcher.finish(format_query_failure(exc))
+        return
     if not data:
-        await matcher.finish("❌ 获取数据失败。")
+        await matcher.finish("❌ 查询失败：未获取到玩家数据")
         return
 
     hist_key = f"{uid}_{username}"
@@ -349,6 +443,16 @@ async def _fetch_one_with_retry(username: str) -> Optional[dict[str, Any]]:
                 logger.warning(
                     f"[tetr_chercher] fetch {username} returned None, "
                     f"retry {attempt+1}/{len(_RETRY_BACKOFFS)} in {_RETRY_BACKOFFS[attempt]}s"
+                )
+        except TetrQueryError as e:
+            if attempt < len(_RETRY_BACKOFFS):
+                logger.warning(
+                    f"[tetr_chercher] fetch {username} failed ({e.kind}): {e.reason}, "
+                    f"retry {attempt+1}/{len(_RETRY_BACKOFFS)} in {_RETRY_BACKOFFS[attempt]}s"
+                )
+            else:
+                logger.warning(
+                    f"[tetr_chercher] fetch {username} failed ({e.kind}): {e.reason}"
                 )
         except Exception as e:
             if attempt < len(_RETRY_BACKOFFS):

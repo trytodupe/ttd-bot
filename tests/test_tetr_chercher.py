@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import nonebot
 import pytest
 
@@ -379,3 +380,262 @@ def test_handle_query_unranked_shows_placeholder(tetr_chercher_modules, tmp_path
     assert "无BLITZ数据" in message
     assert "无ZEN数据" in message
     assert f"100 Exp ( Lv.{_expected_level(100)} ) 玩家经验" in message
+
+
+# ── Query: failure reasons ───────────────────────────────────────────────
+
+
+_EXPECTED_PLAYER_NOT_FOUND_NOTE = (
+    "玩家不存在或未注册。\n"
+    "TETR.IO 是一款由 osk 开发的免费在线多人俄罗斯方块游戏，于 2020 年 3 月发布。"
+    "它以现代美术风格、流畅的操作手感和高竞技性著称，核心特色是拥有名为 "
+    "TETRA LEAGUE 的排位匹配系统，让全球玩家能实时对战。\n"
+    "游戏支持 Windows、macOS 和 Linux，可直接在浏览器游玩或下载桌面客户端。"
+    "模式涵盖排位 1v1、爬楼“QUICK PLAY”，以及 40 行、两分钟闪电战等单机挑战。\n"
+)
+
+
+def test_player_not_found_note_is_hardcoded(tetr_chercher_modules):
+    module, _, _ = tetr_chercher_modules
+    assert module.PLAYER_NOT_FOUND_NOTE == _EXPECTED_PLAYER_NOT_FOUND_NOTE
+
+
+def test_handle_query_returns_player_not_found_note(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: dict[str, str] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    async def fake_fetch_user_data(username: str):
+        raise module.TetrQueryError("user_not_found", "No such user!")
+
+    monkeypatch.setattr(module.query_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module, "fetch_user_data", fake_fetch_user_data)
+
+    asyncio.run(
+        module.handle_query(
+            SimpleNamespace(get_user_id=lambda: 12345),
+            module.query_matcher,
+            "missing-player",
+        )
+    )
+
+    assert captured == {"message": _EXPECTED_PLAYER_NOT_FOUND_NOTE}
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "expected"),
+    [
+        ("invalid_request", "用户名参数无效", "❌ 查询失败：用户名参数无效"),
+        ("rate_limited", "Too many requests", "❌ 查询失败：Too many requests"),
+        ("service_error", "HTTP 503", "❌ 查询失败：HTTP 503"),
+        ("timeout", "查询超时", "❌ 查询失败：查询超时"),
+    ],
+)
+def test_handle_query_returns_failure_reason(
+    tetr_chercher_modules, tmp_path, monkeypatch, kind, reason, expected
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: dict[str, str] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    async def fake_fetch_user_data(username: str):
+        raise module.TetrQueryError(kind, reason)
+
+    monkeypatch.setattr(module.query_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module, "fetch_user_data", fake_fetch_user_data)
+
+    asyncio.run(
+        module.handle_query(
+            SimpleNamespace(get_user_id=lambda: 12345),
+            module.query_matcher,
+            "some-player",
+        )
+    )
+
+    assert captured == {"message": expected}
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload=None, invalid_json: bool = False):
+        self.status_code = status_code
+        self.payload = payload
+        self.invalid_json = invalid_json
+
+    def json(self):
+        if self.invalid_json:
+            raise ValueError("invalid JSON")
+        return self.payload
+
+
+class _FakeAsyncClient:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def get(self, url: str):
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def _install_fake_client(monkeypatch, module, outcomes):
+    def make_client(**kwargs):
+        return _FakeAsyncClient(outcomes)
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", make_client)
+
+
+def _summary_payload():
+    return {
+        "success": True,
+        "data": {
+            "40l": {
+                "record": {
+                    "user": {"username": "trytodupe", "country": "HK"},
+                    "results": {"stats": {"finaltime": 12345}},
+                }
+            },
+            "blitz": {"record": {"results": {"stats": {"score": 6789}}}},
+            "league": {
+                "tr": 1234.56,
+                "v": 3.21,
+                "rank": "s",
+                "standing": 1234,
+                "standing_local": 56,
+            },
+            "achievements": [{"n": "xp", "v": 9999}],
+            "zen": {"score": 42, "level": 7},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("response", "kind", "reason"),
+    [
+        (
+            _FakeResponse(
+                404,
+                {"success": False, "error": {"msg": "No such user!"}},
+            ),
+            "user_not_found",
+            "No such user!",
+        ),
+        (
+            _FakeResponse(
+                422,
+                {"success": False, "error": {"msg": "invalid user param"}},
+            ),
+            "invalid_request",
+            "invalid user param",
+        ),
+        (
+            _FakeResponse(429, {"success": False}),
+            "rate_limited",
+            "TETR.IO 接口限流，请稍后重试",
+        ),
+        (
+            _FakeResponse(
+                503,
+                {"success": False, "error": {"msg": "maintenance"}},
+            ),
+            "service_error",
+            "maintenance",
+        ),
+        (
+            _FakeResponse(
+                200,
+                {"success": False, "error": {"msg": "upstream failure"}},
+            ),
+            "api_error",
+            "upstream failure",
+        ),
+        (
+            _FakeResponse(
+                200,
+                {"success": False, "error": {"msg": "account no longer exists"}},
+            ),
+            "user_not_found",
+            "account no longer exists",
+        ),
+        (_FakeResponse(200, invalid_json=True), "invalid_response", "TETR.IO 返回数据无法解析"),
+        (
+            _FakeResponse(200, {"success": True, "data": {}}),
+            "invalid_response",
+            "TETR.IO 返回数据缺少玩家信息",
+        ),
+    ],
+)
+def test_fetch_user_data_preserves_failure_reason(
+    tetr_chercher_modules, monkeypatch, response, kind, reason
+):
+    module, _, _ = tetr_chercher_modules
+    _install_fake_client(monkeypatch, module, [response])
+
+    with pytest.raises(module.TetrQueryError) as exc_info:
+        asyncio.run(module.fetch_user_data("missing-player"))
+
+    assert exc_info.value.kind == kind
+    assert exc_info.value.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("exception", "kind"),
+    [
+        (httpx.TimeoutException("timed out"), "timeout"),
+        (httpx.ConnectError("connection refused"), "network_error"),
+    ],
+)
+def test_fetch_user_data_preserves_transport_failure(
+    tetr_chercher_modules, monkeypatch, exception, kind
+):
+    module, _, _ = tetr_chercher_modules
+    _install_fake_client(monkeypatch, module, [exception])
+
+    with pytest.raises(module.TetrQueryError) as exc_info:
+        asyncio.run(module.fetch_user_data("trytodupe"))
+
+    assert exc_info.value.kind == kind
+    assert exc_info.value.reason
+
+
+def test_fetch_user_data_does_not_fail_when_playtime_fetch_fails(
+    tetr_chercher_modules, monkeypatch
+):
+    module, _, _ = tetr_chercher_modules
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, _summary_payload()), httpx.ConnectError("info unavailable")],
+    )
+
+    data = asyncio.run(module.fetch_user_data("trytodupe"))
+
+    assert data is not None
+    assert data["username"] == "trytodupe"
+    assert data["playtime"] == 0
+
+
+def test_fetch_user_data_rejects_empty_username(tetr_chercher_modules):
+    module, _, _ = tetr_chercher_modules
+
+    with pytest.raises(module.TetrQueryError) as exc_info:
+        asyncio.run(module.fetch_user_data("   "))
+
+    assert exc_info.value.kind == "invalid_request"
+    assert exc_info.value.reason == "用户名不能为空"
