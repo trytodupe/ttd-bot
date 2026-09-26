@@ -594,3 +594,90 @@ async def test_recovery_removes_proposal_rejected_while_disconnected(
 
     assert proposal_store.all() == []
     assert registry.get_alias_owner(proposal.alias) is None
+
+
+def _setup_ping_handler(monkeypatch, tmp_path, package, storage, *, member_ids):
+    """Wire the message handler to a temp registry and capture outgoing pings."""
+    registry = storage.AliasRegistry(tmp_path / "aliases.json")
+    for index in range(6):
+        registry.add_alias(1000 + index, f"ping{index}")
+
+    async def fake_member_ids(bot, group_id):
+        return set(member_ids)
+
+    sent = []
+
+    async def fake_send(msg):
+        sent.append(msg)
+
+    monkeypatch.setattr(package, "registry", registry)
+    monkeypatch.setattr(package.config, "auto_ping_burst_threshold", 5)
+    monkeypatch.setattr(package, "_get_group_member_ids", fake_member_ids)
+    monkeypatch.setattr(package.matcher, "send", fake_send, raising=False)
+    return sent
+
+
+def _group_event(text: str) -> SimpleNamespace:
+    return SimpleNamespace(get_plaintext=lambda: text, group_id=1022240664)
+
+
+def _at_qqs(message) -> list[str]:
+    return [str(seg.data["qq"]) for seg in message if seg.type == "at"]
+
+
+@pytest.mark.asyncio
+async def test_handle_silently_ignores_ping_burst_at_threshold(
+    auto_ping_modules,
+    tmp_path,
+    monkeypatch,
+):
+    package, storage, _ = auto_ping_modules
+    member_ids = {1000 + index for index in range(5)}
+    sent = _setup_ping_handler(
+        monkeypatch, tmp_path, package, storage, member_ids=member_ids
+    )
+
+    await package.handle(
+        SimpleNamespace(),
+        _group_event("ping0 ping1 ping2 ping3 ping4"),
+    )
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_handle_pings_below_burst_threshold(auto_ping_modules, tmp_path, monkeypatch):
+    package, storage, _ = auto_ping_modules
+    member_ids = {1000 + index for index in range(4)}
+    sent = _setup_ping_handler(
+        monkeypatch, tmp_path, package, storage, member_ids=member_ids
+    )
+
+    await package.handle(
+        SimpleNamespace(),
+        _group_event("ping0 ping1 ping2 ping3"),
+    )
+
+    assert len(sent) == 1
+    assert _at_qqs(sent[0]) == ["1000", "1001", "1002", "1003"]
+
+
+@pytest.mark.asyncio
+async def test_handle_burst_threshold_counts_only_group_members(
+    auto_ping_modules,
+    tmp_path,
+    monkeypatch,
+):
+    package, storage, _ = auto_ping_modules
+    member_ids = {1000, 1001, 1002}
+    sent = _setup_ping_handler(
+        monkeypatch, tmp_path, package, storage, member_ids=member_ids
+    )
+
+    await package.handle(
+        SimpleNamespace(),
+        _group_event("ping0 ping1 ping2 ping3 ping4 ping5"),
+    )
+
+    assert len(sent) == 1
+    assert _at_qqs(sent[0]) == ["1000", "1001", "1002"]

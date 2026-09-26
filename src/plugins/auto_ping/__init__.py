@@ -333,6 +333,14 @@ async def handle(bot: Bot, event: GroupMessageEvent) -> None:
     if not targets_in_group:
         return
 
+    if len(targets_in_group) >= config.auto_ping_burst_threshold:
+        logger.debug(
+            "Silently ignoring ping burst to %d users in group %s",
+            len(targets_in_group),
+            event.group_id,
+        )
+        return
+
     msg = Message()
     for qq in targets_in_group:
         msg += MessageSegment.at(qq)
