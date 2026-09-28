@@ -34,10 +34,6 @@ class NotFound(ReplayQueueError):
     pass
 
 
-class InvalidTransition(ReplayQueueError):
-    pass
-
-
 class CooldownActive(ReplayQueueError):
     def __init__(self, available_at: datetime):
         self.available_at = available_at
@@ -101,7 +97,13 @@ async def list_reviewers() -> list[OsuReplayReviewer]:
         return list(result.scalars().all())
 
 
-async def submit_request(user_qq: str, osu_username: str, origin_group_id: str) -> OsuReplayRequest:
+async def submit_request(
+    user_qq: str,
+    osu_username: str,
+    origin_group_id: str,
+    *,
+    cooldown_exempt: bool = False,
+) -> OsuReplayRequest:
     now = utc_now()
     username = validate_osu_username(osu_username)
     async with get_session() as session:
@@ -125,7 +127,7 @@ async def submit_request(user_qq: str, osu_username: str, origin_group_id: str) 
             .limit(1)
         )
         previous = previous_result.scalar_one_or_none()
-        if previous is not None:
+        if previous is not None and not cooldown_exempt:
             available_at = cooldown_until(previous)
             if available_at is not None and now < available_at:
                 raise CooldownActive(available_at)
@@ -193,6 +195,7 @@ async def cancel_request(user_qq: str) -> OsuReplayRequest:
             raise NotFound("没有可以取消的申请。")
         request.status = "cancelled"
         await session.commit()
+        await session.refresh(request)
         return request
 
 
@@ -206,55 +209,20 @@ async def list_requests() -> list[OsuReplayRequest]:
         return list(result.scalars().all())
 
 
-async def confirm_request(request_id: str | int, confirmed_by: str) -> OsuReplayRequest:
+async def review_request(
+    reviewer_qq: str,
+    recording_group_id: str,
+    request_id: str | int | None = None,
+) -> OsuReplayRequest:
+    """Confirm, take, and start the one-message recording session atomically."""
     parsed_id = _request_id(request_id)
-    async with get_session() as session:
-        result = await session.execute(
-            select(OsuReplayRequest).where(OsuReplayRequest.id == parsed_id).with_for_update()
-        )
-        request = result.scalar_one_or_none()
-        if request is None:
-            raise NotFound("没有找到这个工单。")
-        if request.status != "pending":
-            raise InvalidTransition("只有 pending 工单可以确认入队。")
-        request.status = "queued"
-        request.confirmed_at = utc_now()
-        request.confirmed_by = str(confirmed_by)
-        await session.commit()
-        return request
-
-
-async def take_request(reviewer_qq: str, request_id: str | int | None = None) -> OsuReplayRequest:
-    parsed_id = _request_id(request_id)
-    async with get_session() as session:
-        own = await session.execute(
-            select(OsuReplayRequest.id).where(
-                OsuReplayRequest.reviewer_qq == str(reviewer_qq),
-                OsuReplayRequest.status == "reviewing",
-            )
-        )
-        if own.scalar_one_or_none() is not None:
-            raise ReplayQueueError("你已经接了一条 reviewing 工单。")
-        statement = select(OsuReplayRequest).where(OsuReplayRequest.status == "queued")
-        if parsed_id is not None:
-            statement = statement.where(OsuReplayRequest.id == parsed_id)
-        result = await session.execute(statement.order_by(OsuReplayRequest.created_at).with_for_update())
-        request = result.scalars().first()
-        if request is None:
-            raise NotFound("没有找到可以接的 queued 工单。")
-        request.status = "reviewing"
-        request.taken_at = utc_now()
-        request.reviewer_qq = str(reviewer_qq)
-        await session.commit()
-        return request
-
-
-async def start_recording(reviewer_qq: str, group_id: str) -> OsuReplayRequest:
     async with _recording_session_lock:
-        return await _start_recording(reviewer_qq, group_id)
+        return await _review_request(reviewer_qq, recording_group_id, parsed_id)
 
 
-async def _start_recording(reviewer_qq: str, group_id: str) -> OsuReplayRequest:
+async def _review_request(
+    reviewer_qq: str, recording_group_id: str, parsed_id: int | None
+) -> OsuReplayRequest:
     async with get_session() as session:
         active_result = await session.execute(
             select(OsuReplayRequest.id).where(
@@ -265,21 +233,38 @@ async def _start_recording(reviewer_qq: str, group_id: str) -> OsuReplayRequest:
         )
         if active_result.scalar_one_or_none() is not None:
             raise ReplayQueueError("已经有一个录制会话在进行中。")
-        result = await session.execute(
-            select(OsuReplayRequest)
-            .where(
-                OsuReplayRequest.status == "reviewing",
+        own = await session.execute(
+            select(OsuReplayRequest.id).where(
                 OsuReplayRequest.reviewer_qq == str(reviewer_qq),
+                OsuReplayRequest.status == "reviewing",
             )
-            .with_for_update()
         )
-        request = result.scalar_one_or_none()
+        if own.scalar_one_or_none() is not None:
+            raise ReplayQueueError("你已经接了一条 reviewing 工单。")
+
+        statement = select(OsuReplayRequest).where(
+            OsuReplayRequest.status.in_(("pending", "queued"))
+        )
+        if parsed_id is not None:
+            statement = statement.where(OsuReplayRequest.id == parsed_id)
+        result = await session.execute(
+            statement.order_by(OsuReplayRequest.created_at).with_for_update()
+        )
+        request = result.scalars().first()
         if request is None:
-            raise NotFound("你没有 reviewing 工单。")
-        request.recording_started_at = utc_now()
+            raise NotFound("没有找到可以接的 pending 或 queued 工单。")
+        now = utc_now()
+        if request.status == "pending":
+            request.confirmed_at = now
+            request.confirmed_by = str(reviewer_qq)
+        request.status = "reviewing"
+        request.taken_at = now
+        request.reviewer_qq = str(reviewer_qq)
+        request.recording_started_at = now
         request.recording_ended_at = None
-        request.recording_group_id = str(group_id)
+        request.recording_group_id = str(recording_group_id)
         await session.commit()
+        await session.refresh(request)
         return request
 
 
@@ -307,36 +292,16 @@ async def _end_recording(reviewer_qq: str, group_id: str) -> OsuReplayRequest:
         request.recording_ended_at = utc_now()
         request.status = "completed"
         await session.commit()
+        await session.refresh(request)
         return request
 
 
-async def release_request(reviewer_qq: str, request_id: str | int) -> OsuReplayRequest:
-    parsed_id = _request_id(request_id)
-    async with get_session() as session:
-        result = await session.execute(
-            select(OsuReplayRequest)
-            .where(
-                OsuReplayRequest.id == parsed_id,
-                OsuReplayRequest.status == "reviewing",
-                OsuReplayRequest.reviewer_qq == str(reviewer_qq),
-            )
-            .with_for_update()
-        )
-        request = result.scalar_one_or_none()
-        if request is None:
-            raise NotFound("没有找到你接的 reviewing 工单。")
-        request.status = "queued"
-        if request.recording_started_at is not None and request.recording_ended_at is None:
-            request.recording_ended_at = utc_now()
-        request.reviewer_qq = None
-        await session.execute(
-            delete(OsuReplayReviewMessage).where(OsuReplayReviewMessage.request_id == request.id)
-        )
-        await session.commit()
-        return request
+async def cancel_review(reviewer_qq: str) -> OsuReplayRequest:
+    async with _recording_session_lock:
+        return await _cancel_review(reviewer_qq)
 
 
-async def discard_current(reviewer_qq: str) -> OsuReplayRequest:
+async def _cancel_review(reviewer_qq: str) -> OsuReplayRequest:
     async with get_session() as session:
         result = await session.execute(
             select(OsuReplayRequest)
@@ -349,30 +314,16 @@ async def discard_current(reviewer_qq: str) -> OsuReplayRequest:
         request = result.scalar_one_or_none()
         if request is None:
             raise NotFound("你没有 reviewing 工单。")
-        request.status = "cancelled"
-        if request.recording_started_at is not None and request.recording_ended_at is None:
-            request.recording_ended_at = utc_now()
+        request.status = "queued"
+        request.reviewer_qq = None
+        request.recording_started_at = None
+        request.recording_ended_at = None
+        request.recording_group_id = None
         await session.execute(
             delete(OsuReplayReviewMessage).where(OsuReplayReviewMessage.request_id == request.id)
         )
         await session.commit()
-        return request
-
-
-async def reject_request(request_id: str | int, reason: str | None) -> OsuReplayRequest:
-    parsed_id = _request_id(request_id)
-    async with get_session() as session:
-        result = await session.execute(
-            select(OsuReplayRequest).where(OsuReplayRequest.id == parsed_id).with_for_update()
-        )
-        request = result.scalar_one_or_none()
-        if request is None:
-            raise NotFound("没有找到这个工单。")
-        if request.status != "pending":
-            raise InvalidTransition("只有 pending 工单可以拒绝。")
-        request.status = "rejected"
-        request.reject_reason = (reason or "未说明理由").strip()[:1000]
-        await session.commit()
+        await session.refresh(request)
         return request
 
 

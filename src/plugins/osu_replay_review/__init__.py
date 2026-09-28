@@ -12,7 +12,7 @@ __plugin_meta__ = PluginMetadata(
         "丁丁 queue <osu用户名>\n"
         "丁丁 status\n"
         "丁丁 cancel\n"
-        "reviewer 使用 丁丁 list / 丁丁 take / 丁丁 start / 丁丁 end"
+        "reviewer 使用 丁丁老巢 / 丁丁 review [#] / 丁丁 review cancel"
     ),
     supported_adapters={"~onebot.v11"},
 )
