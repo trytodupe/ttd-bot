@@ -27,6 +27,6 @@ start_pre() {
 
 	ebegin "Running DB migrations"
 	cd /home/ttd/deploy/ttd-bot
-	su -s /bin/sh ttd -c "cd /home/ttd/deploy/ttd-bot && .venv/bin/nb orm upgrade" >/dev/null 2>&1
+	.venv/bin/nb orm upgrade >/dev/null 2>&1
 	eend $?
 }

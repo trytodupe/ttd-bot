@@ -98,6 +98,13 @@ def test_ttd_help_lookup_accepts_provider_name():
     assert doc.key == "wordcloud"
 
 
+def test_ttd_help_lookup_accepts_dindin_alias():
+    doc = get_feature_doc("丁丁")
+
+    assert doc is not None
+    assert doc.key == "osu_replay_review"
+
+
 def test_ttd_help_long_message_threshold():
     assert _is_long_message("short") is False
     assert _is_long_message("x" * 1201) is True

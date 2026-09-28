@@ -16,6 +16,7 @@ class FeatureDoc:
     commands: tuple[str, ...] = ()
     more_info: str | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    aliases: tuple[str, ...] = field(default_factory=tuple)
 
 
 FEATURE_DOCS: tuple[FeatureDoc, ...] = (
@@ -137,6 +138,29 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
         description="查询 osu! 玩家自 2022-11 起的 ScoreV2 playcount 和占比。",
         providers=("scorev2_query",),
         commands=("ttd sv2 <osu! 用户名>",),
+    ),
+    FeatureDoc(
+        key="osu_replay_review",
+        title="osu! Replay Review 排队",
+        description="申请 replay review，reviewer 确认后录制并发布到申请群。",
+        providers=("osu_replay_review",),
+        visibility="admin",
+        commands=(
+            "丁丁 queue <osu用户名>",
+            "丁丁 status",
+            "丁丁 cancel",
+            "丁丁 list",
+            "丁丁 confirm <#>",
+            "丁丁 take [#]",
+            "丁丁 start / 丁丁 end",
+            "丁丁 reject <#> [理由]",
+            "丁丁 release <#>",
+            "丁丁 discard",
+            "丁丁 resend <#>",
+            "丁丁 reviewer add/remove/list @用户",
+            "丁丁 reset <QQ号>",
+        ),
+        aliases=("丁丁",),
     ),
     FeatureDoc(
         key="status",
@@ -306,6 +330,8 @@ def get_feature_doc(key: str) -> FeatureDoc | None:
         return _DOCS_BY_KEY[doc_keys[0]]
     for doc in FEATURE_DOCS:
         if normalized == doc.title.lower():
+            return doc
+        if normalized in {alias.lower() for alias in doc.aliases}:
             return doc
     return None
 
