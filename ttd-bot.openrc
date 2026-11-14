@@ -2,9 +2,18 @@
 
 description="ttd-bot - NoneBot QQ bot"
 pidfile="/run/${RC_SVCNAME}.pid"
+supervisor="supervise-daemon"
 command="/home/ttd/deploy/ttd-bot/.venv/bin/python"
 command_args="/home/ttd/deploy/ttd-bot/bot.py"
-start_stop_daemon_args="--background --make-pidfile --user ttd --stdout /home/ttd/deploy/ttd-bot/data/bot.log --stderr /home/ttd/deploy/ttd-bot/data/bot.log"
+command_user="ttd:ttd"
+directory="/home/ttd/deploy/ttd-bot"
+output_log="/home/ttd/deploy/ttd-bot/data/bot.log"
+error_log="/home/ttd/deploy/ttd-bot/data/bot.log"
+respawn_delay=5
+respawn_max=5
+respawn_period=60
+export PYTHONFAULTHANDLER=1
+export PYTHONUNBUFFERED=1
 retry="TERM/30/KILL/10"
 
 depend() {
@@ -27,6 +36,6 @@ start_pre() {
 
 	ebegin "Running DB migrations"
 	cd /home/ttd/deploy/ttd-bot
-	.venv/bin/nb orm upgrade >/dev/null 2>&1
+	su -s /bin/sh ttd -c "cd /home/ttd/deploy/ttd-bot && .venv/bin/nb orm upgrade" >/dev/null 2>&1
 	eend $?
 }
