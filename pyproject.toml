@@ -21,7 +21,7 @@ dependencies = [
     "nonebot-plugin-wordcloud>=0.9.0",
     "nonebot-plugin-datastore>=1.3.1",
     "nonebot-plugin-add-friends @ git+https://github.com/trytodupe/nonebot-plugin-add-friends@46fe28f0676ec63b94fd7142bd596af1db3f5ccb",
-    "nonebot-plugin-auto-sendlike>=0.0.12",
+    "nonebot-plugin-auto-sendlike @ git+https://github.com/trytodupe/nonebot-plugin-auto-sendlike@b3fe0747fdfd75911db66d7be160488f8e3d6e0a",
     "nonebot-plugin-authrespond>=1.8",
     "nonebot-plugin-deer-pipe @ git+https://github.com/trytodupe/nonebot-plugin-deer-pipe@46fd3c6aab020474388b62c49af6c4028cf5dd79",
     # "nonebot-plugin-learning-chat @ git+https://github.com/trytodupe/nonebot-plugin-learning-chat@6502044",

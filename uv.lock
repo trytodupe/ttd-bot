@@ -1365,16 +1365,12 @@ wheels = [
 [[package]]
 name = "nonebot-plugin-auto-sendlike"
 version = "0.0.12"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/trytodupe/nonebot-plugin-auto-sendlike?rev=b3fe0747fdfd75911db66d7be160488f8e3d6e0a#b3fe0747fdfd75911db66d7be160488f8e3d6e0a" }
 dependencies = [
     { name = "nonebot-adapter-onebot" },
     { name = "nonebot-plugin-apscheduler" },
     { name = "nonebot-plugin-localstore" },
     { name = "nonebot2" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/da/d4/ade27ebb13ccfbfaa392f65c16022ef7981b232fae9899b0e24eb5fae509/nonebot_plugin_auto_sendlike-0.0.12.tar.gz", hash = "sha256:577b523129d89bcfc40cf70a6509c10549d6b0dfcdcb626521291d7c203fdf87", size = 4310, upload-time = "2025-05-30T13:10:34.916Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/31/12/03ac9db413e1125a5ab05a31872806af5956c45f31cf006223914170b785/nonebot_plugin_auto_sendlike-0.0.12-py3-none-any.whl", hash = "sha256:7053c4b6296c90018c95e01320fe32e28543fbdd0212186fd096efaa8209a7f9", size = 5230, upload-time = "2025-05-30T13:10:34.094Z" },
 ]
 
 [[package]]
@@ -2433,7 +2429,7 @@ requires-dist = [
     { name = "nonebot-plugin-apscheduler", specifier = ">=0.5.0" },
     { name = "nonebot-plugin-authrespond", specifier = ">=1.8" },
     { name = "nonebot-plugin-auto-enter-group" },
-    { name = "nonebot-plugin-auto-sendlike", specifier = ">=0.0.12" },
+source = { git = "https://github.com/trytodupe/nonebot-plugin-auto-sendlike?rev=b3fe0747fdfd75911db66d7be160488f8e3d6e0a#b3fe0747fdfd75911db66d7be160488f8e3d6e0a" }
     { name = "nonebot-plugin-chatrecorder", specifier = ">=0.7.0" },
     { name = "nonebot-plugin-clovers", specifier = ">=0.3.5" },
     { name = "nonebot-plugin-datastore", specifier = ">=1.3.1" },
