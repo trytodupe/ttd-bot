@@ -40,6 +40,15 @@ def test_cooldown_starts_at_recording_end_and_can_be_reset():
     assert logic.cooldown_until(request) is None
 
 
+def test_status_labels_are_chinese_but_unknown_values_are_preserved():
+    assert logic.status_label("pending") == "正在排队"
+    assert logic.status_label("queued") == "正在排队"
+    assert logic.status_label("reviewing") == "丁一丁处理中"
+    assert logic.status_label("completed") == "已完成"
+    assert logic.status_label("cancelled") == "已取消"
+    assert logic.status_label("future_status") == "future_status"
+
+
 def test_serialize_message_blocks_uses_raw_segments_and_drops_blank_text():
     message = [
         {"type": "text", "data": {"text": "  "}},

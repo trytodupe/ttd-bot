@@ -37,7 +37,7 @@ class NotFound(ReplayQueueError):
 class CooldownActive(ReplayQueueError):
     def __init__(self, available_at: datetime):
         self.available_at = available_at
-        super().__init__(f"cooldown until {available_at.isoformat()}")
+        super().__init__(f"冷却截止时间：{available_at.isoformat()}")
 
 
 def utc_now() -> datetime:
@@ -70,7 +70,7 @@ async def add_reviewer(user_qq: str, added_by: str) -> None:
             select(OsuReplayReviewer).where(OsuReplayReviewer.user_qq == str(user_qq))
         )
         if existing.scalar_one_or_none() is not None:
-            raise ReplayQueueError("该用户已经是 reviewer。")
+            raise ReplayQueueError("该用户已经是丁一丁。")
         session.add(
             OsuReplayReviewer(
                 user_qq=str(user_qq), added_by=str(added_by), added_at=utc_now()
@@ -86,7 +86,7 @@ async def remove_reviewer(user_qq: str) -> None:
         )
         reviewer = result.scalar_one_or_none()
         if reviewer is None:
-            raise NotFound("该用户不是 reviewer。")
+            raise NotFound("该用户不是丁一丁。")
         await session.delete(reviewer)
         await session.commit()
 
@@ -240,7 +240,7 @@ async def _review_request(
             )
         )
         if own.scalar_one_or_none() is not None:
-            raise ReplayQueueError("你已经接了一条 reviewing 工单。")
+            raise ReplayQueueError("你已经接了一条丁一丁处理中的工单。")
 
         statement = select(OsuReplayRequest).where(
             OsuReplayRequest.status.in_(("pending", "queued"))
@@ -252,7 +252,7 @@ async def _review_request(
         )
         request = result.scalars().first()
         if request is None:
-            raise NotFound("没有找到可以接的 pending 或 queued 工单。")
+            raise NotFound("没有找到可以处理的排队工单。")
         now = utc_now()
         if request.status == "pending":
             request.confirmed_at = now
@@ -313,7 +313,7 @@ async def _cancel_review(reviewer_qq: str) -> OsuReplayRequest:
         )
         request = result.scalar_one_or_none()
         if request is None:
-            raise NotFound("你没有 reviewing 工单。")
+            raise NotFound("你没有丁一丁处理中的工单。")
         request.status = "queued"
         request.reviewer_qq = None
         request.recording_started_at = None
@@ -516,14 +516,14 @@ async def deliver_request(bot: Bot, request: OsuReplayRequest) -> bool:
     else:
         nickname = str(members.get(applicant, {}).get("card") or applicant)
         announce.append(MessageSegment.text(f"@{nickname}"))
-    announce.append(MessageSegment.text(f" osu! replay review #{request.id}"))
+    announce.append(MessageSegment.text(f" osu! 回放反馈 #{request.id}"))
     outgoing: list[Message] = [announce]
     for row in messages:
         outgoing.extend(
             await _convert_blocks(bot, list(row.message_blocks), group_id, members)
         )
     if not outgoing:
-        outgoing = [Message(MessageSegment.text(f"osu! replay review #{request.id}"))]
+        outgoing = [Message(MessageSegment.text(f"osu! 回放反馈 #{request.id}"))]
     for message in outgoing:
         try:
             receipt = await bot.call_api("send_group_msg", group_id=group_id, message=message)

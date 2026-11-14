@@ -6,6 +6,19 @@ from datetime import datetime
 from typing import Any
 
 
+STATUS_LABELS = {
+    "pending": "正在排队",
+    "queued": "正在排队",
+    "reviewing": "丁一丁处理中",
+    "completed": "已完成",
+    "cancelled": "已取消",
+}
+
+
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): _json_value(item) for key, item in value.items()}

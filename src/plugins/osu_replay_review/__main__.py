@@ -11,6 +11,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from . import config, service
+from .logic import status_label
 
 
 _recording_write_lock = asyncio.Lock()
@@ -20,8 +21,8 @@ DINDIN_HELP = (
     "丁丁 queue <osu用户名>\n"
     "丁丁 status\n"
     "丁丁 cancel\n"
-    "reviewer：丁丁老巢 / 丁丁 review [#] / 丁丁 review cancel\n"
-    "superuser：丁丁 reviewer add/remove @用户 / 丁丁 reviewer / 丁丁 reset <QQ号>"
+    "丁一丁：丁丁老巢 / 丁丁 review [#] / 丁丁 review cancel\n"
+    "管理员：丁丁 reviewer add/remove @用户 / 丁丁 reviewer / 丁丁 reset <QQ号>"
 )
 
 
@@ -60,23 +61,23 @@ def _qq_arg(args: Message) -> str:
 async def _guard_reviewer(bot: Bot, matcher: Any, event: MessageEvent) -> bool:
     if await _is_reviewer(bot, event.user_id):
         return True
-    await matcher.finish("你不是 reviewer。")
+    await matcher.finish("你不是丁一丁。")
     return False
 
 
 async def _guard_superuser(bot: Bot, matcher: Any, event: MessageEvent) -> bool:
     if _is_superuser(bot, event.user_id):
         return True
-    await matcher.finish("只有 superuser 可以使用这个命令。")
+    await matcher.finish("只有管理员可以使用这个命令。")
     return False
 
 
 def _request_line(request: service.OsuReplayRequest) -> str:
-    reviewer = f" reviewer={request.reviewer_qq}" if request.reviewer_qq else ""
+    reviewer = f" 丁一丁={request.reviewer_qq}" if request.reviewer_qq else ""
     delivery = ""
     if request.status == "completed":
         delivery = " 已发布" if request.delivered_at is not None else " 发布失败"
-    return f"#{request.id} {request.status} {request.osu_username} QQ={request.user_qq}{reviewer}{delivery}"
+    return f"#{request.id} {status_label(request.status)} {request.osu_username} QQ={request.user_qq}{reviewer}{delivery}"
 
 
 def _error_message(exc: Exception) -> str:
@@ -117,7 +118,7 @@ async def handle_queue(bot: Bot, event: MessageEvent, args: Message = CommandArg
             str(event.group_id),
             cooldown_exempt=cooldown_exempt,
         )
-        await queue_cmd.finish(f"已提交 #{request.id}，等待 reviewer 处理。")
+        await queue_cmd.finish(f"已提交 #{request.id}，等待丁一丁处理。")
     except Exception as exc:
         await queue_cmd.finish(_error_message(exc))
 
@@ -139,7 +140,7 @@ async def handle_nest(bot: Bot, event: MessageEvent, args: Message = CommandArg(
 async def handle_status(bot: Bot, event: MessageEvent) -> None:
     requests = await service.get_user_requests(str(event.user_id))
     if not requests:
-        await status_cmd.finish("你还没有 replay review 申请。")
+        await status_cmd.finish("你还没有回放反馈申请。")
     lines = [_request_line(request) for request in requests]
     latest = requests[0]
     cooldown_exempt = await _is_reviewer(bot, str(event.user_id))
@@ -184,7 +185,7 @@ async def handle_review(bot: Bot, event: MessageEvent, args: Message = CommandAr
         request = await service.review_request(
             str(event.user_id), str(event.group_id), parts[0] if parts else None
         )
-        await review_cmd.finish(f"已接 #{request.id}，请发送一条审核消息，发送后自动结束。")
+        await review_cmd.finish(f"已接 #{request.id}，请发送一条反馈消息，发送后自动结束。")
     except Exception as exc:
         await review_cmd.finish(_error_message(exc))
 
@@ -199,7 +200,7 @@ async def handle_reviewer(bot: Bot, event: MessageEvent, args: Message = Command
         if not action:
             reviewers = await service.list_reviewers()
             await reviewer_cmd.finish(
-                "\n".join(item.user_qq for item in reviewers) or "暂无 reviewer。"
+                "\n".join(item.user_qq for item in reviewers) or "暂无丁一丁。"
             )
         if action not in {"add", "remove"}:
             await reviewer_cmd.finish("用法：丁丁 reviewer add/remove @用户")
@@ -212,9 +213,9 @@ async def handle_reviewer(bot: Bot, event: MessageEvent, args: Message = Command
             user_qq = _qq_arg(Message(target[1]))
         if action == "add":
             await service.add_reviewer(user_qq, str(event.user_id))
-            await reviewer_cmd.finish("已添加 reviewer。")
+            await reviewer_cmd.finish("已将该用户设置为丁一丁。")
         await service.remove_reviewer(user_qq)
-        await reviewer_cmd.finish("已移除 reviewer。")
+        await reviewer_cmd.finish("已取消该用户的丁一丁身份。")
     except Exception as exc:
         await reviewer_cmd.finish(_error_message(exc))
 
