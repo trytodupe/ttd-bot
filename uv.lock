@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -1520,7 +1520,7 @@ default = [
 [[package]]
 name = "nonebot-plugin-parser"
 version = "2.6.7"
-source = { git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=e6828e20f3021248504afdc0035eb7a6450d2df7#e6828e20f3021248504afdc0035eb7a6450d2df7" }
+source = { git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97#749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97" }
 dependencies = [
     { name = "aiofiles" },
     { name = "apilmoji", extra = ["rich"] },
@@ -2429,7 +2429,7 @@ requires-dist = [
     { name = "nonebot-plugin-apscheduler", specifier = ">=0.5.0" },
     { name = "nonebot-plugin-authrespond", specifier = ">=1.8" },
     { name = "nonebot-plugin-auto-enter-group" },
-source = { git = "https://github.com/trytodupe/nonebot-plugin-auto-sendlike?rev=b3fe0747fdfd75911db66d7be160488f8e3d6e0a#b3fe0747fdfd75911db66d7be160488f8e3d6e0a" }
+    { name = "nonebot-plugin-auto-sendlike", git = "https://github.com/trytodupe/nonebot-plugin-auto-sendlike?rev=b3fe0747fdfd75911db66d7be160488f8e3d6e0a" },
     { name = "nonebot-plugin-chatrecorder", specifier = ">=0.7.0" },
     { name = "nonebot-plugin-clovers", specifier = ">=0.3.5" },
     { name = "nonebot-plugin-datastore", specifier = ">=1.3.1" },
@@ -2438,7 +2438,7 @@ source = { git = "https://github.com/trytodupe/nonebot-plugin-auto-sendlike?rev=
     { name = "nonebot-plugin-localstore", specifier = ">=0.7.4" },
     { name = "nonebot-plugin-moellmchats", git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=476df48" },
     { name = "nonebot-plugin-orm", extras = ["default"], specifier = ">=0.8.2" },
-    { name = "nonebot-plugin-parser", extras = ["ytdlp"], git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=e6828e20f3021248504afdc0035eb7a6450d2df7" },
+    { name = "nonebot-plugin-parser", extras = ["ytdlp"], git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97" },
     { name = "nonebot-plugin-status", git = "https://github.com/trytodupe/plugin-status?rev=b64c2a62b004e339ac4c975b63b7a6253c8abeab" },
     { name = "nonebot-plugin-steam-game-status", git = "https://github.com/trytodupe/nonebot_plugin_steam_game_status?rev=4209a03ed793451c50b22b5e20c3d8885edb08f5" },
     { name = "nonebot-plugin-tortoise-orm", git = "https://github.com/trytodupe/nonebot-plugin-tortoise-orm?rev=135b31627a195811fd3030faeb9e5e5911fc2c79" },

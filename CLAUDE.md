@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-ttd-bot is a QQ chatbot built on [NoneBot2](https://v2.nonebot.dev/) with the OneBot V11 adapter. It connects to QQ via [NapCat](https://github.com/NapNeko/NapCatQQ) running on the same machine.
+ttd-bot is a QQ chatbot built on [NoneBot2](https://v2.nonebot.dev/) with the OneBot V11 adapter. It connects to QQ via SnowLuma running in Docker on the same machine. The upstream repository has become private; use the public fork [JosephTian876/SnowLuma](https://github.com/JosephTian876/SnowLuma) for source and release lookup.
 
 **Stack:** Python 3.12, uv, NoneBot2, PostgreSQL (in Docker), OpenRC
 
@@ -31,6 +31,8 @@ Single machine (this one). The bot runs as an **OpenRC service** (`rc-service tt
 **Workflow:** make code changes → `rc-service ttd-bot restart`. Downtime is acceptable. Test manually by stopping the service and running `uv run python bot.py`.
 
 PostgreSQL runs in Docker (`ttd-bot-postgres-1`), port 5432 exposed. The `.env` uses `@localhost:5432` (not Docker hostname).
+
+SnowLuma is deployed separately in `/home/ttd/deploy/SnowLuma` and managed by `rc-service snowluma start|stop|restart|status`. Its Compose file reads `SNOWLUMA_IMAGE` from that directory's `.env`. As of 2026-11-09, the running image is `snowluma:v1.14.8-event-filter-qq3.2.28-48517-native-v1.11.4`, which includes local patches. When upgrading from the public fork, check those patches and QQ/native compatibility before replacing the image; changing the source reference alone does not upgrade the deployment.
 
 CI is disabled (`.github/workflows/ci.yml.disabled`). Docker files kept as reference.
 
