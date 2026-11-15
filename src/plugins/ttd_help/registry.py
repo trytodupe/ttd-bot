@@ -47,6 +47,16 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
         notes=("超级用户直接添加别名；普通用户只能 remove 自己的别名。",),
     ),
     FeatureDoc(
+        key="cabbage_guard",
+        title="白菜观察站",
+        description="追踪白菜复读禁言风险，给危险出站消息补 !，并向聊天模型提供群内现场信息。",
+        providers=("cabbage_guard",),
+        visibility="background",
+        commands=("白菜",),
+        notes=("仅限群 136312506；直接发送纯文本“白菜”，无需 ttd 前缀或 @。",),
+        aliases=("白菜",),
+    ),
+    FeatureDoc(
         key="react",
         title="自动回应",
         description="普通模式以 5% 概率回应；轮转模式持续轮换表情。",
@@ -297,6 +307,7 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
 
 IGNORED_PROVIDERS: frozenset[str] = frozenset(
     {
+        "_counter_game",  # Disabled plugin directory; not loaded by NoneBot.
         "nonebot-plugin-auto-sendlike",
         "nonebot_plugin_chatrecorder",
         "nonebot_plugin_clovers",

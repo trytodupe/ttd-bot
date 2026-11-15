@@ -117,6 +117,12 @@ The internal `dev_agent_gateway` is the narrow exception: it accepts bare
 so it can fail closed before ordinary plugins see them. It inspects message
 segments directly and does not treat ordinary group traffic as staging input.
 
+The group-specific `cabbage_guard` is another narrow exception: only group
+`136312506` accepts the exact plain-text message `白菜`, without a nickname or
+mention, to show the current repeat-mute risk. It tracks the rolling group
+window, protects risky outgoing messages with `!`, and supplies scoped runtime
+context to moellmchats through its optional group-context provider interface.
+
 ---
 
 ## 5. Known Gotchas
