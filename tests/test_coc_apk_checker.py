@@ -938,11 +938,54 @@ class FakeStreamContext:
         return False
 
 
+class FakeJsonResponse:
+    def __init__(self, payload: dict, status_code: int = 200):
+        self._payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            request = httpx.Request("GET", "https://example.invalid/history")
+            response = httpx.Response(self.status_code, request=request)
+            raise httpx.HTTPStatusError(
+                "history failed", request=request, response=response
+            )
+
+    def json(self):
+        return self._payload
+
+
 class FakeHttpClient:
-    def __init__(self, response: FakeStreamResponse):
+    def __init__(
+        self,
+        response: FakeStreamResponse,
+        history_payload: dict | None = None,
+    ):
         self._response = response
+        self._history_payload = (
+            history_payload
+            if history_payload is not None
+            else {
+                "version_list": [
+                    {
+                        "version_name": "18.367.1",
+                        "version_code": "180367001",
+                        "update_date": "2026-04-01T00:00:00+00:00",
+                        "asset": {
+                            "type": "APK",
+                            "url": "https://data.winudf.com/APK/test.apk",
+                        },
+                    }
+                ]
+            }
+        )
+        self.stream_urls: list[str] = []
+
+    async def get(self, url: str, headers: dict[str, str]):
+        return FakeJsonResponse(self._history_payload)
 
     def stream(self, method: str, url: str, headers: dict[str, str]):
+        self.stream_urls.append(url)
         return FakeStreamContext(self._response)
 
 
@@ -1106,3 +1149,69 @@ async def test_apkpure_download_rejects_generic_binary_without_zip_signature(tmp
         await source.download_apk(client, tmp_path)
 
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_apkpure_download_uses_versioned_filename_when_header_omits_version(
+    tmp_path,
+):
+    sources = _import_sources()
+    source = sources.ApkPureSource()
+
+    asset_url = "https://data.winudf.com/APK/direct-download-token"
+    response = FakeStreamResponse(
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": 'attachment; filename="Clash+of+Clans.apk"',
+        },
+        chunks=[b"PK\x03\x04apk-data"],
+    )
+    client = FakeHttpClient(
+        response,
+        history_payload={
+            "version_list": [
+                {
+                    "version_name": "19.32.4",
+                    "version_code": "190032005",
+                    "update_date": "2026-11-16T11:43:01+07:00",
+                    "asset": {
+                        "type": "APK",
+                        "url": asset_url,
+                    },
+                }
+            ]
+        },
+    )
+
+    downloaded = await source.download_apk(client, tmp_path)
+
+    assert client.stream_urls == [asset_url]
+    assert downloaded.filename == "Clash_of_Clans_19.32.4_APKPure.apk"
+    assert downloaded.path.name == "Clash_of_Clans_19.32.4_APKPure.apk"
+    assert downloaded.path.read_bytes() == b"PK\x03\x04apk-data"
+
+
+@pytest.mark.asyncio
+async def test_apkpure_download_raises_when_asset_url_missing(tmp_path):
+    sources = _import_sources()
+    source = sources.ApkPureSource()
+
+    response = FakeStreamResponse(chunks=[b"PK\x03\x04apk-data"])
+    client = FakeHttpClient(
+        response,
+        history_payload={
+            "version_list": [
+                {
+                    "version_name": "19.32.4",
+                    "version_code": "190032005",
+                    "update_date": "2026-11-16T11:43:01+07:00",
+                    "asset": {"type": "APK", "url": ""},
+                }
+            ]
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="No APK download URL found"):
+        await source.download_apk(client, tmp_path)
+
+    assert client.stream_urls == []

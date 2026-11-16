@@ -228,7 +228,7 @@ class ApkComboSource:
 
 
 # ---------------------------------------------------------------------------
-# ApkPureSource (legacy – APKPure stopped publishing plain APKs for new versions)
+# ApkPureSource
 # ---------------------------------------------------------------------------
 
 
@@ -238,9 +238,6 @@ class ApkPureSource:
     _HISTORY_URL = (
         "https://tapi.pureapk.com/v3/get_app_his_version"
         "?package_name=com.supercell.clashofclans&hl=en"
-    )
-    _DOWNLOAD_URL = (
-        "https://d.apkpure.com/b/APK/com.supercell.clashofclans?version=latest"
     )
     _HISTORY_HEADERS = {
         "Ual-Access-Businessid": "projecta",
@@ -273,6 +270,7 @@ class ApkPureSource:
     }
     _APK_MIME = "application/vnd.android.package-archive"
     _GENERIC_BINARY_MIME = "application/octet-stream"
+    _VERSIONED_FILENAME_RE = re.compile(r"^Clash_of_Clans_[^/]+_[^/]+\.apk$")
 
     # ------------------------------------------------------------------
     # internal helpers (moved from __init__.py)
@@ -299,26 +297,51 @@ class ApkPureSource:
             update_date=update_date,
         )
 
+    @staticmethod
+    def _extract_asset_url(item: Any) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        asset = item.get("asset")
+        if not isinstance(asset, dict):
+            return None
+        url = str(asset.get("url", "")).strip()
+        if url:
+            return url
+        urls = asset.get("urls")
+        if isinstance(urls, list):
+            for candidate in urls:
+                candidate_url = str(candidate).strip()
+                if candidate_url:
+                    return candidate_url
+        return None
+
     @classmethod
-    def _select_latest_version(
+    def _select_latest_entry(
         cls, payload: dict[str, Any]
-    ) -> CocVersion | None:
+    ) -> tuple[CocVersion, str | None] | None:
         version_list = payload.get("version_list")
         if not isinstance(version_list, list):
             return None
 
-        versions = [
-            version
+        entries = [
+            (version, cls._extract_asset_url(item))
             for item in version_list
             if (version := cls._parse_version_row(item)) is not None
         ]
-        if not versions:
+        if not entries:
             return None
 
         return max(
-            versions,
-            key=lambda version: (version.version_code_int, version.update_date),
+            entries,
+            key=lambda entry: (entry[0].version_code_int, entry[0].update_date),
         )
+
+    @classmethod
+    def _select_latest_version(
+        cls, payload: dict[str, Any]
+    ) -> CocVersion | None:
+        entry = cls._select_latest_entry(payload)
+        return entry[0] if entry is not None else None
 
     @staticmethod
     def _decode_content_disposition_filename(
@@ -365,20 +388,30 @@ class ApkPureSource:
     # public interface
     # ------------------------------------------------------------------
 
+    async def _fetch_history_payload(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, Any]:
+        response = await client.get(self._HISTORY_URL, headers=self._HISTORY_HEADERS)
+        response.raise_for_status()
+        return response.json()
+
     async def get_latest_version(
         self, client: httpx.AsyncClient
     ) -> CocVersion | None:
-        response = await client.get(self._HISTORY_URL, headers=self._HISTORY_HEADERS)
-        response.raise_for_status()
-        payload: dict[str, Any] = response.json()
+        payload = await self._fetch_history_payload(client)
         return self._select_latest_version(payload)
 
     async def download_apk(
         self, client: httpx.AsyncClient, shared_dir: Path
     ) -> DownloadedApk:
+        payload = await self._fetch_history_payload(client)
+        entry = self._select_latest_entry(payload)
+        if entry is None or not entry[1]:
+            raise RuntimeError("No APK download URL found in APKPure version list")
+        version, download_url = entry
 
         async with client.stream(
-            "GET", self._DOWNLOAD_URL, headers=self._DOWNLOAD_HEADERS
+            "GET", download_url, headers=self._DOWNLOAD_HEADERS
         ) as response:
             response.raise_for_status()
             filename = self._decode_content_disposition_filename(
@@ -402,6 +435,8 @@ class ApkPureSource:
                 )
 
             normalized = _normalize(filename)
+            if not self._VERSIONED_FILENAME_RE.fullmatch(normalized):
+                normalized = f"Clash_of_Clans_{version.version_name}_APKPure.apk"
             target_path = shared_dir / normalized
             temp_path = shared_dir / f".{normalized}.part"
             temp_path.unlink(missing_ok=True)
