@@ -28,6 +28,10 @@ from nonebot.adapters.onebot.v11 import (
 )
 from nonebug import App
 
+pytestmark = pytest.mark.skip(
+    reason="plugin is intentionally disabled by its leading underscore"
+)
+
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -61,13 +61,20 @@ class HistoryStorage:
         with self.file_path.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
 
-    def record(self, key: str, data: dict[str, Any], now: Optional[float] = None) -> None:
+    def record(
+        self,
+        key: str,
+        data: dict[str, Any],
+        now: Optional[float] = None,
+        *,
+        save: bool = True,
+    ) -> bool:
         if now is None:
             now = time.time()
 
         entries = self._data.get(key, [])
         if entries and now - entries[-1][0] < _DEDUP_WINDOW:
-            return  # skip near-duplicate snapshot
+            return False  # skip near-duplicate snapshot
 
         entries.append((now, data))
 
@@ -76,6 +83,11 @@ class HistoryStorage:
             entries = [e for e in entries if e[0] >= cutoff]
 
         self._data[key] = entries
+        if save:
+            self._save()
+        return True
+
+    def flush(self) -> None:
         self._save()
 
     def get_closest_to_24h_ago(

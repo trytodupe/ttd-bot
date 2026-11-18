@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+import ssl
 import time
 from itertools import product
 from pathlib import Path
@@ -33,6 +36,32 @@ __plugin_meta__ = PluginMetadata(
 config = get_plugin_config(Config)
 
 PROXY = None
+_SSL_CONTEXT = ssl.create_default_context()
+_BATCH_CLIENT: ContextVar[Optional[Any]] = ContextVar(
+    "tetr_chercher_batch_client", default=None
+)
+_USER_AGENT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://tetr.io/",
+}
+
+
+@asynccontextmanager
+async def _borrow_http_client():
+    shared = _BATCH_CLIENT.get()
+    if shared is not None:
+        yield shared
+        return
+    async with httpx.AsyncClient(
+        proxy=PROXY,
+        headers=_USER_AGENT_HEADERS,
+        timeout=15.0,
+        verify=_SSL_CONTEXT,
+    ) as client:
+        yield client
 
 DATA_FILE: Path = store.get_data_file(
     plugin_name="nonebot_plugin_tetr_chercher",
@@ -219,16 +248,9 @@ async def fetch_user_data(username: str) -> dict[str, Any]:
         raise TetrQueryError("invalid_request", "用户名不能为空")
 
     url = f"https://ch.tetr.io/api/users/{clean_name}/summaries"
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        ),
-        "Referer": "https://tetr.io/",
-    }
 
     try:
-        async with httpx.AsyncClient(proxy=PROXY, headers=headers, timeout=15.0) as client:
+        async with _borrow_http_client() as client:
             resp = await client.get(url)
             if resp.status_code != 200:
                 raise _failure_from_response(resp)
@@ -240,6 +262,7 @@ async def fetch_user_data(username: str) -> dict[str, Any]:
                 ) from exc
 
             gametime_val = 0.0
+            profile_user: dict[str, Any] | None = None
             info_url = f"https://ch.tetr.io/api/users/{clean_name}"
             try:
                 info_resp = await client.get(info_url)
@@ -256,6 +279,8 @@ async def fetch_user_data(username: str) -> dict[str, Any]:
                             info_data = info_json.get("data")
                             if isinstance(info_data, dict):
                                 gametime_val = _coerce_float(info_data.get("gametime", 0))
+                                if info_data.get("username") or info_data.get("_id"):
+                                    profile_user = info_data
                 else:
                     logger.warning(
                         f"[Tetrio] playtime fetch returned HTTP {info_resp.status_code}"
@@ -271,8 +296,17 @@ async def fetch_user_data(username: str) -> dict[str, Any]:
             raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
 
         mode_40l = raw.get("40l")
-        record = mode_40l.get("record") if isinstance(mode_40l, dict) else None
-        user_obj = record.get("user") if isinstance(record, dict) else None
+        record_40l = mode_40l.get("record") if isinstance(mode_40l, dict) else None
+        user_obj = record_40l.get("user") if isinstance(record_40l, dict) else None
+        if not isinstance(user_obj, dict):
+            mode_blitz = raw.get("blitz")
+            record_blitz = (
+                mode_blitz.get("record") if isinstance(mode_blitz, dict) else None
+            )
+            blitz_user = (
+                record_blitz.get("user") if isinstance(record_blitz, dict) else None
+            )
+            user_obj = blitz_user if isinstance(blitz_user, dict) else profile_user
         if not isinstance(user_obj, dict):
             raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
 
@@ -431,6 +465,9 @@ _RETRY_BACKOFFS = (2, 4, 8)     # seconds; 3 retries
 _DELAY_BETWEEN_USERS = 1.0      # TETR.IO politeness
 
 
+_NON_RETRYABLE_KINDS = frozenset({"user_not_found", "invalid_request"})
+
+
 async def _fetch_one_with_retry(username: str) -> Optional[dict[str, Any]]:
     for attempt, delay in enumerate([0, *_RETRY_BACKOFFS]):
         if delay:
@@ -445,6 +482,11 @@ async def _fetch_one_with_retry(username: str) -> Optional[dict[str, Any]]:
                     f"retry {attempt+1}/{len(_RETRY_BACKOFFS)} in {_RETRY_BACKOFFS[attempt]}s"
                 )
         except TetrQueryError as e:
+            if e.kind in _NON_RETRYABLE_KINDS:
+                logger.debug(
+                    f"[tetr_chercher] fetch {username} skipped ({e.kind}): {e.reason}"
+                )
+                return None
             if attempt < len(_RETRY_BACKOFFS):
                 logger.warning(
                     f"[tetr_chercher] fetch {username} failed ({e.kind}): {e.reason}, "
@@ -470,13 +512,27 @@ async def _scheduled_fetch_all() -> None:
     logger.info(f"[tetr_chercher] scheduled fetch starting for {len(bindings)} users")
     now = time.time()
     successes = 0
-    for qq_uid, tetr_name in bindings.items():
-        hist_key = f"{qq_uid}_{tetr_name}"
-        data = await _fetch_one_with_retry(tetr_name)
-        if data:
-            history_storage.record(hist_key, data, now=now)
-            successes += 1
-        await asyncio.sleep(_DELAY_BETWEEN_USERS)
+    dirty = False
+    async with httpx.AsyncClient(
+        proxy=PROXY,
+        headers=_USER_AGENT_HEADERS,
+        timeout=15.0,
+        verify=_SSL_CONTEXT,
+    ) as shared_client:
+        token = _BATCH_CLIENT.set(shared_client)
+        try:
+            for qq_uid, tetr_name in bindings.items():
+                hist_key = f"{qq_uid}_{tetr_name}"
+                data = await _fetch_one_with_retry(tetr_name)
+                if data:
+                    if history_storage.record(hist_key, data, now=now, save=False):
+                        dirty = True
+                    successes += 1
+                await asyncio.sleep(_DELAY_BETWEEN_USERS)
+        finally:
+            _BATCH_CLIENT.reset(token)
+    if dirty:
+        await asyncio.to_thread(history_storage.flush)
     logger.info(f"[tetr_chercher] scheduled fetch done: {successes}/{len(bindings)} succeeded")
 
 

@@ -588,19 +588,19 @@ def _log_check_result(
     players_str: str | None = None
     if result.online:
         players_str = f"{result.players_online}/{result.players_max}"
-    append_check_log({
-        "ts": now,
-        "src": source,
-        "ip": result.ip,
-        "ok": result.online,
-        "players": players_str,
-        "ping": result.ping_ms,
-        "err": result.error,
-        "prev": server_state.get("last_status"),
-        "cf": server_state.get("consecutive_failures", 0),
-        "cs": server_state.get("consecutive_successes", 0),
-        "msg": change_message,
-    })
+    logger.debug(
+        "MC check src={} ip={} ok={} players={} ping={} err={} prev={} cf={} cs={} msg={}",
+        source,
+        result.ip,
+        result.online,
+        players_str,
+        result.ping_ms,
+        result.error,
+        server_state.get("last_status"),
+        server_state.get("consecutive_failures", 0),
+        server_state.get("consecutive_successes", 0),
+        change_message,
+    )
 
 
 async def _run_check(
@@ -628,16 +628,24 @@ async def _run_check(
                     owner, groups = unique_ips[ip]
                     unique_ips[ip] = (owner, groups + (group_id,))
 
-        unique_ips_list = list(unique_ips)
-        unique_checks = await asyncio.gather(
-            *[_check_server(ip) for ip in unique_ips_list]
-        )
-        unique_results: dict[str, ServerCheckResult] = dict(
-            zip(unique_ips_list, unique_checks)
-        )
-        preset_results: list[tuple[QueryPreset, ServerCheckResult]] = []
+        all_target_ips = list(unique_ips)
         for preset in broadcast_presets:
-            preset_results.append((preset, await _check_server(preset.target_ip)))
+            if preset.target_ip not in unique_ips and preset.target_ip not in all_target_ips:
+                all_target_ips.append(preset.target_ip)
+
+        all_checks = await asyncio.gather(
+            *[_check_server(ip) for ip in all_target_ips]
+        )
+        all_results_by_ip: dict[str, ServerCheckResult] = dict(
+            zip(all_target_ips, all_checks)
+        )
+        unique_results: dict[str, ServerCheckResult] = {
+            ip: all_results_by_ip[ip] for ip in unique_ips
+        }
+        preset_results: list[tuple[QueryPreset, ServerCheckResult]] = [
+            (preset, all_results_by_ip[preset.target_ip])
+            for preset in broadcast_presets
+        ]
 
         now = time.time()
         change_messages: dict[int, list[str]] = {}
@@ -723,7 +731,7 @@ async def _run_check(
                         if player_messages:
                             change_messages.setdefault(group_id, []).extend(player_messages)
             if save:
-                save_state(state)
+                await asyncio.to_thread(save_state, state)
 
         if send_changes:
             for group_id, messages in change_messages.items():

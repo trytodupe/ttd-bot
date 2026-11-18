@@ -639,3 +639,48 @@ def test_fetch_user_data_rejects_empty_username(tetr_chercher_modules):
 
     assert exc_info.value.kind == "invalid_request"
     assert exc_info.value.reason == "用户名不能为空"
+
+
+def test_fetch_user_data_falls_back_to_user_profile_when_40l_record_missing(
+    tetr_chercher_modules, monkeypatch
+):
+    module, _, _ = tetr_chercher_modules
+    no_40l_summary = {
+        "success": True,
+        "data": {
+            "40l": {"record": None},
+            "league": {"tr": 20000.0, "v": 45.0, "rank": "u", "standing": 500, "standing_local": 20},
+            "zen": {"score": 10, "level": 2},
+        },
+    }
+    user_profile = {
+        "success": True,
+        "data": {"_id": "abc", "username": "reimo", "country": "CN", "gametime": 3600.0},
+    }
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, no_40l_summary), _FakeResponse(200, user_profile)],
+    )
+
+    data = asyncio.run(module.fetch_user_data("reimo"))
+    assert data["username"] == "reimo"
+    assert data["country"] == "CN"
+    assert data["sprint"] is None
+    assert data["playtime"] == 3600.0
+
+
+def test_fetch_one_with_retry_skips_retries_for_user_not_found(
+    tetr_chercher_modules, monkeypatch
+):
+    module, _, _ = tetr_chercher_modules
+    calls = 0
+
+    async def fake_fetch(username: str):
+        nonlocal calls
+        calls += 1
+        raise module.TetrQueryError("user_not_found", "No such user!")
+
+    monkeypatch.setattr(module, "fetch_user_data", fake_fetch)
+    assert asyncio.run(module._fetch_one_with_retry("ghost_user")) is None
+    assert calls == 1

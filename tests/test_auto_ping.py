@@ -31,7 +31,7 @@ def _reaction(reaction_id: str) -> ReactionChoice:
     )
 
 @pytest.fixture(scope="module")
-def auto_ping_modules():
+def auto_ping_modules(tmp_path_factory):
     try:
         driver = nonebot.get_driver()
     except ValueError:
@@ -52,7 +52,12 @@ def auto_ping_modules():
 
     package = importlib.import_module("auto_ping")
     storage = importlib.import_module("auto_ping.storage")
+    proposals = importlib.import_module("auto_ping.proposals")
     helpers = importlib.import_module("auto_ping.helpers")
+
+    isolated_dir = tmp_path_factory.mktemp("auto_ping_state")
+    package.registry = storage.AliasRegistry(isolated_dir / "aliases.json")
+    package.proposal_store = proposals.ProposalStore(isolated_dir / "proposals.json")
     return package, storage, helpers
 
 

@@ -70,9 +70,24 @@ def _parse_group_ids(value: Any) -> list[int]:
     return group_ids
 
 
+_PRESETS_CACHE_KEY: tuple[Path, int, int] | None = None
+_PRESETS_CACHE_DATA: dict[str, dict[str, Any]] = {}
+
+
 def load_presets() -> dict[str, dict[str, Any]]:
-    if not PRESETS_FILE.exists():
+    global _PRESETS_CACHE_KEY, _PRESETS_CACHE_DATA
+
+    try:
+        st = PRESETS_FILE.stat()
+    except OSError:
+        _PRESETS_CACHE_KEY = None
+        _PRESETS_CACHE_DATA = {}
         return {}
+
+    cache_key = (PRESETS_FILE, st.st_mtime_ns, st.st_size)
+    if _PRESETS_CACHE_KEY == cache_key:
+        return _PRESETS_CACHE_DATA
+
     try:
         with PRESETS_FILE.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -105,6 +120,9 @@ def load_presets() -> dict[str, dict[str, Any]]:
         if isinstance(aliases, list):
             preset_entry["aliases"] = aliases
         presets[normalized_trigger] = preset_entry
+
+    _PRESETS_CACHE_KEY = cache_key
+    _PRESETS_CACHE_DATA = presets
     return presets
 
 

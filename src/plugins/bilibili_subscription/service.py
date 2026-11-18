@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from typing import Any
 
 from bilibili_api.user import User
 from httpx import AsyncClient, QueryParams
+from httpx import AsyncClient as _RealAsyncClient
 from nonebot import logger
 from nonebot.exception import ActionFailed, NetworkError
 from nonebot_plugin_alconna.uniseg import SupportAdapter, Target
@@ -110,9 +112,44 @@ def active_live_start(status: dict[str, Any]) -> int | None:
     return live_start or None
 
 
+_SSL_CONTEXT = ssl.create_default_context()
+_shared_live_client: AsyncClient | None = None
+_shared_live_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_shared_live_client() -> AsyncClient:
+    global _shared_live_client, _shared_live_loop
+    loop = asyncio.get_running_loop()
+    if (
+        _shared_live_client is None
+        or _shared_live_client.is_closed
+        or _shared_live_loop is not loop
+    ):
+        _shared_live_client = _RealAsyncClient(
+            headers=COMMON_HEADER,
+            timeout=COMMON_TIMEOUT,
+            verify=_SSL_CONTEXT,
+        )
+        _shared_live_loop = loop
+    return _shared_live_client
+
+
+async def close_http_client() -> None:
+    global _shared_live_client, _shared_live_loop
+    if _shared_live_client is not None and not _shared_live_client.is_closed:
+        await _shared_live_client.aclose()
+    _shared_live_client = None
+    _shared_live_loop = None
+
+
 async def fetch_live_statuses(uids: list[str]) -> dict[str, dict[str, Any]]:
     params = QueryParams([("uids[]", uid) for uid in uids])
-    async with AsyncClient(headers=COMMON_HEADER, timeout=COMMON_TIMEOUT) as client:
+    if AsyncClient is not _RealAsyncClient:
+        async with AsyncClient(headers=COMMON_HEADER, timeout=COMMON_TIMEOUT) as client:
+            response = await client.get(LIVE_STATUS_URL, params=params)
+            response.raise_for_status()
+    else:
+        client = _get_shared_live_client()
         response = await client.get(LIVE_STATUS_URL, params=params)
         response.raise_for_status()
     payload = response.json()

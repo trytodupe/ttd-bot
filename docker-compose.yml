@@ -3,6 +3,7 @@ services:
     image: postgres:17
     command: >
       postgres
+      -c shared_buffers=512MB
       -c synchronous_commit=off
       -c checkpoint_timeout=30min
       -c max_wal_size=4GB
@@ -14,7 +15,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-ttd_bot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./db/postgres:/var/lib/postgresql/data
     healthcheck:

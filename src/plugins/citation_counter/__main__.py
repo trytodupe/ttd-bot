@@ -1,16 +1,33 @@
+from __future__ import annotations
+
+import asyncio
 import datetime
-import logging
+import sqlite3
 
-from nonebot import on_command, on_message, permission
-from nonebot.rule import is_type, to_me
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
-
-from nonebot import CommandGroup
+from nonebot import CommandGroup, get_driver, logger, on_message, require
+from nonebot.adapters.onebot.v11 import GroupMessageEvent
+from nonebot.rule import Rule, is_type, to_me
 from sqlalchemy import select
 
+require("nonebot_plugin_orm")
+require("nonebot_plugin_uninfo")
+require("nonebot_plugin_chatrecorder")
 
-from .citation_counter_db import *
+from nonebot_plugin_chatrecorder.model import MessageRecord
+from nonebot_plugin_orm import get_session
+from nonebot_plugin_uninfo.orm import SessionModel, UserModel
+
+from src.db_tuning import register_alembic_index_filter
+
+register_alembic_index_filter()
+
 from .__init__ import config
+from .citation_counter_db import (
+    ensure_initialized,
+    get_counts_by_date_sync,
+    get_total_counts_sync,
+    increment_citation_sync,
+)
 
 
 citation_db = config.citation_counter_db_path
@@ -23,123 +40,158 @@ today_cmd = cite_cmd_group.command("today")
 yesterday_cmd = cite_cmd_group.command("yesterday")
 total_cmd = cite_cmd_group.command("total")
 
-async def handle_command(event: GroupMessageEvent, date: datetime.date, prompt: str, finish_cmd):
+
+@get_driver().on_startup
+async def _init_citation_storage() -> None:
+    try:
+        await asyncio.to_thread(ensure_initialized, citation_db)
+    except Exception as exc:
+        logger.warning(f"Failed to initialize citation_counter DB: {exc}")
+
+
+async def _resolve_user_names(user_ids: list[int]) -> dict[int, str]:
+    if not user_ids:
+        return {}
+    str_ids = [str(uid) for uid in user_ids]
+    names: dict[int, str] = {uid: str(uid) for uid in user_ids}
+    async with get_session() as db_session:
+        statement = select(UserModel.user_id, UserModel.user_data).where(
+            UserModel.user_id.in_(str_ids)
+        )
+        result = await db_session.execute(statement)
+        for uid_str, user_data in result.all():
+            try:
+                uid_int = int(uid_str)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(user_data, dict):
+                name = user_data.get("name")
+                if name:
+                    names[uid_int] = str(name)
+    return names
+
+
+async def handle_command(
+    event: GroupMessageEvent,
+    date: datetime.date | None,
+    prompt: str,
+    finish_cmd,
+) -> None:
     group_id = event.group_id
     try:
-        citation_db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(citation_db.resolve()) as conn:
-            await init_db(conn)
-            if date is None:
-                d = await get_all_data(conn, group_id)
-            else:
-                d = await get_data_by_date(conn, group_id, date)
-        if not d:
-            await finish_cmd.finish(f"{prompt}无数据")
+        if date is None:
+            counts = await asyncio.to_thread(get_total_counts_sync, citation_db, group_id)
         else:
-            user_names = {}
-            async with get_session() as db_session:
-                for user_id in d.keys():
-                    statement = select(UserModel.user_data).where(UserModel.user_id == user_id)
-                    result = await db_session.execute(statement)
-                    user_data = result.scalar_one_or_none()
-                    if user_data:
-                        user_names[user_id] = user_data.get("name", user_id)
-                    else:
-                        user_names[user_id] = user_id
-            await finish_cmd.finish(f"{prompt}引用数：\n" + "\n".join([f"{user_names[k]}: {v}" for k, v in d.items()]))
-    except sqlite3.Error as e:
-        logging.error(f"An error occurred: {e}")
+            counts = await asyncio.to_thread(
+                get_counts_by_date_sync, citation_db, group_id, date
+            )
+    except sqlite3.Error as exc:
+        logger.error(f"citation_counter SQLite read failed: {exc}")
         await finish_cmd.finish("出错了..")
+        return
+
+    if not counts:
+        await finish_cmd.finish(f"{prompt}无数据")
+        return
+
+    user_names = await _resolve_user_names(list(counts.keys()))
+    lines = [f"{user_names.get(uid, str(uid))}: {cnt}" for uid, cnt in counts.items()]
+    await finish_cmd.finish(f"{prompt}引用数：\n" + "\n".join(lines))
+
+
+@cmd.handle()
+async def _(event: GroupMessageEvent) -> None:
+    await handle_command(event, datetime.date.today(), "今日", cmd)
+
 
 @today_cmd.handle()
-async def _(event: GroupMessageEvent):
+async def _(event: GroupMessageEvent) -> None:
     await handle_command(event, datetime.date.today(), "今日", today_cmd)
 
+
 @yesterday_cmd.handle()
-async def _(event: GroupMessageEvent):
-    await handle_command(event, datetime.date.today() - datetime.timedelta(days=1), "昨日", yesterday_cmd)
+async def _(event: GroupMessageEvent) -> None:
+    await handle_command(
+        event, datetime.date.today() - datetime.timedelta(days=1), "昨日", yesterday_cmd
+    )
+
 
 @total_cmd.handle()
-async def _(event: GroupMessageEvent):
+async def _(event: GroupMessageEvent) -> None:
     await handle_command(event, None, "本群", total_cmd)
 
 
-test = on_command("test", rule=to_me(), permission=permission.SUPERUSER)
-@test.handle()
-async def _(event: MessageEvent):
-    await test.finish("t")
+def _extract_reply_message_id(event: GroupMessageEvent) -> str | None:
+    for seg in event.original_message:
+        if seg.type == "reply":
+            raw_id = seg.data.get("id")
+            if raw_id is None:
+                return None
+            try:
+                if int(raw_id) == 0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+            return str(raw_id)
+    return None
+
 
 def is_reply(event: GroupMessageEvent) -> bool:
-    # debug
-    # print("===>")
-    # print(event.message_id)
-    # print(event.user_id)
-    # print(event.group_id)
-    # print(event.original_message)
-    # print("<===")
-
-    for seg in event.original_message:
-        # print(seg.type, seg.data)
-        if seg.type == 'reply':
-            if int(seg.data['id']) != 0:
-                return True
-            else:
-                return False
-    return False
+    if str(event.user_id) in config.citation_counter_ignore_user_ids:
+        return False
+    return _extract_reply_message_id(event) is not None
 
 
-async def get_user_id_from_message_id(message_id: str) -> str:
+async def get_user_id_from_message_id(message_id: str) -> str | None:
     async with get_session() as db_session:
         statement = (
             select(UserModel.user_id)
-            .where(MessageRecord.message_id == message_id)
             .join(SessionModel, UserModel.id == SessionModel.user_persist_id)
             .join(MessageRecord, SessionModel.id == MessageRecord.session_persist_id)
+            .where(MessageRecord.message_id == message_id)
+            .order_by(MessageRecord.id.desc())
+            .limit(1)
         )
         result = await db_session.execute(statement)
-        user_ids = result.scalars().all()
-        user_id = user_ids[-1] if user_ids else None
-    return user_id
+        return result.scalar_one_or_none()
 
-reply = on_message(rule=is_reply, block=False)
+
+reply = on_message(rule=Rule(is_reply), priority=50, block=False)
+
 
 @reply.handle()
-async def _(event: GroupMessageEvent):
-    group_id = event.group_id
-
-    for seg in event.original_message:
-        # print(seg)
-        if seg.type == 'reply':
-            reply_message_id: str = seg.data['id']
-
+async def _(event: GroupMessageEvent) -> None:
+    reply_message_id = _extract_reply_message_id(event)
     if reply_message_id is None:
-        logging.warning(f"can't find reply message id in {event.original_message}")
         return
 
-    replied_user_id = await get_user_id_from_message_id(reply_message_id)
+    replied_user_id: str | None = None
+    event_reply = getattr(event, "reply", None)
+    if event_reply is not None:
+        sender = getattr(event_reply, "sender", None)
+        sender_uid = getattr(sender, "user_id", None)
+        if sender_uid:
+            replied_user_id = str(sender_uid)
 
-    if replied_user_id is None:
-        logging.warning(f"can't find replied user id in {reply_message_id}")
-        return
+    if not replied_user_id:
+        replied_user_id = await get_user_id_from_message_id(reply_message_id)
 
-    if str(event.user_id) in config.citation_counter_ignore_user_ids:
+    if not replied_user_id:
+        logger.debug(f"citation_counter: replied user id not found for msg {reply_message_id}")
         return
 
     try:
-        citation_db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(citation_db.resolve()) as conn:
-            await init_db(conn)
-            await add_date(conn, group_id, datetime.date.today())
-            await add_user(conn, group_id, replied_user_id)
+        replied_uid_int = int(replied_user_id)
+    except ValueError:
+        return
 
-            await iterate_number(conn, group_id, datetime.date.today(), replied_user_id)
-
-    except sqlite3.Error as e:
-        logging.error(f"An error occurred: {e}")
-
-    # await reply.finish(f"replied to {reply_message_id}, sent by {replied_user_id}")
-
-
-from nonebot_plugin_orm import get_session
-from nonebot_plugin_uninfo.orm import UserModel, SessionModel
-from nonebot_plugin_chatrecorder.model import MessageRecord
+    try:
+        await asyncio.to_thread(
+            increment_citation_sync,
+            citation_db,
+            event.group_id,
+            datetime.date.today(),
+            replied_uid_int,
+        )
+    except sqlite3.Error as exc:
+        logger.error(f"citation_counter SQLite write failed: {exc}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 from nonebot import on_message
 from nonebot.adapters.onebot.v11 import Message, MessageEvent, MessageSegment
 from nonebot.plugin import PluginMetadata
+from nonebot.rule import Rule
 
 __plugin_meta__ = PluginMetadata(
     name="sticker-to-image",
@@ -103,7 +104,16 @@ def _build_image_reply(source: str, as_file: bool = False) -> MessageSegment:
     return MessageSegment.image(source)
 
 
-matcher = on_message(priority=50, block=False)
+def _matches_sticker_event(event: MessageEvent) -> bool:
+    if not _should_handle_event(event):
+        return False
+    return (
+        _extract_sticker_source(event.message) is not None
+        or _extract_reply_sticker_source(event) is not None
+    )
+
+
+matcher = on_message(rule=Rule(_matches_sticker_event), priority=50, block=False)
 
 
 @matcher.handle()

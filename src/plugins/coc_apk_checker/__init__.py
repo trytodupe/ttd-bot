@@ -23,6 +23,7 @@ from nonebot import (
 from nonebot.adapters.onebot.v11 import Bot, Event
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.plugin import PluginMetadata
+from nonebot.rule import Rule
 
 from .config import Config
 from .sources import (
@@ -407,7 +408,16 @@ def _message_sent_result(pending: PendingUpload) -> UploadResult | None:
     )
 
 
-message_sent_matcher = on("message_sent", priority=1, block=False)
+def _has_pending_upload() -> bool:
+    return _pending_upload is not None
+
+
+message_sent_matcher = on(
+    "message_sent",
+    rule=Rule(_has_pending_upload),
+    priority=1,
+    block=False,
+)
 
 
 @message_sent_matcher.handle()

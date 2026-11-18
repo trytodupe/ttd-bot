@@ -75,7 +75,9 @@ _REGISTRY_LOCK = asyncio.Lock()
 
 
 async def _is_group(event: Event) -> bool:
-    return isinstance(event, GroupMessageEvent)
+    if not isinstance(event, GroupMessageEvent):
+        return False
+    return bool(_match_targets(event.get_plaintext()))
 
 
 matcher = on_message(rule=Rule(_is_group), priority=50, block=False)

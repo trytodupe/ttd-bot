@@ -98,6 +98,27 @@ async def test_reuses_result_for_same_event(bot):
     bot.get_group_member_list.assert_awaited_once_with(group_id=200)
 
 
+async def test_reuses_result_across_distinct_messages_until_invalidated(bot):
+    bot.get_group_member_list.return_value = [{"user_id": 20}]
+
+    class NextEvent:
+        group_id = 200
+        message_id = 301
+
+    with patch.object(
+        group_superuser_gate,
+        "get_driver",
+        return_value=SimpleNamespace(config=SimpleNamespace(superusers={"20"})),
+    ):
+        assert await group_superuser_gate._group_has_superuser(bot, FakeEvent())
+        assert await group_superuser_gate._group_has_superuser(bot, NextEvent())
+        bot.get_group_member_list.assert_awaited_once_with(group_id=200)
+
+        group_superuser_gate.invalidate_group_cache(bot.self_id, 200)
+        assert await group_superuser_gate._group_has_superuser(bot, NextEvent())
+        assert bot.get_group_member_list.await_count == 2
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_private_access_follows_toggle(bot, enabled):
     with patch.object(

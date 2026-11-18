@@ -1,152 +1,158 @@
+"""Normalized SQLite storage for citation_counter with automatic legacy migration."""
+
+from __future__ import annotations
+
+import datetime
+import re
 import sqlite3
-import inspect
+import threading
+from pathlib import Path
 
 
-create_index_table = '''CREATE TABLE IF NOT EXISTS groups (
-    id INTEGER PRIMARY KEY, 
-    group_id INTEGER NOT NULL
-    );'''
-
-create_group_table_template = '''CREATE TABLE IF NOT EXISTS group_{group_id} (
-    id INTEGER PRIMARY KEY,
-    date DATE NOT NULL
-    );'''
+_LEGACY_GROUP_TABLE_RE = re.compile(r"^group_(\d+)$")
+_LEGACY_USER_COL_RE = re.compile(r"^user_(\d+)$")
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[Path] = set()
 
 
-class fstr:
-    def __init__(self, payload):
-        self.payload = payload
-    def __str__(self):
-        vars = inspect.currentframe().f_back.f_globals.copy()
-        vars.update(inspect.currentframe().f_back.f_locals)
-        return self.payload.format(**vars)
+def _connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
 
-# --- DB WRITE ---
-async def init_db(conn):
-    cursor = conn.cursor()
-    cursor.execute(create_index_table)
-    conn.commit()
 
-async def add_group(conn, group_id):
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM groups WHERE group_id = ?", (group_id,))
-    if cursor.fetchone() is None:
-        cursor.execute(str(fstr(create_group_table_template)))
-        cursor.execute(str(fstr("INSERT INTO groups (group_id) VALUES (?)")), (group_id,))
-        conn.commit()
-    # else:
-        # print(f"group_id {group_id} already exists.")
+def _migrate_legacy_tables(conn: sqlite3.Connection) -> None:
+    tables = [
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    ]
+    legacy_tables = [t for t in tables if _LEGACY_GROUP_TABLE_RE.match(t)]
+    if not legacy_tables and "groups" not in tables:
+        return
 
-async def add_date(conn, group_id, date):
-    await add_group(conn, group_id)
-
-    cursor = conn.cursor()
-    cursor.execute(str(fstr("SELECT 1 FROM group_{group_id} WHERE date = ?")), (date,))
-    if cursor.fetchone() is None:
-        cursor.execute(str(fstr("INSERT INTO group_{group_id} (date) VALUES (?)")), (date,))
-        
-        columns = cursor.execute(str(fstr("PRAGMA table_info(group_{group_id})"))).fetchall()
-        
-        for column in columns:
-            if column[1] != 'date':  # 排除 date 列
-                cursor.execute(str(fstr(f"UPDATE group_{group_id} SET {column[1]} = 0 WHERE {column[1]} IS NULL AND date = ?")), (date,))
-        
-        # cursor.execute(str(fstr(create_group_table_template)))
-        conn.commit()
-    # else:
-    #     print(f"date {date} in group {group_id} already exists.")
-
-async def add_user(conn, group_id, user_id):
-    await add_group(conn, group_id)
-
-    cursor = conn.cursor()
-    column_name = f"user_{user_id}"
-    cursor.execute(str(fstr("PRAGMA table_info(group_{group_id})")))
-    columns = [info[1] for info in cursor.fetchall()]
-    if column_name not in columns:
-        cursor.execute(str(fstr(f"ALTER TABLE group_{group_id} ADD COLUMN {column_name} INTEGER DEFAULT 0")))
-        conn.commit()
-    # else:
-    #     print(f"Column {column_name} already exists in group_{group_id}.")
-
-async def iterate_number(conn, group_id, date, user_id):
-    await add_date(conn, group_id, date)
-    await add_user(conn, group_id, user_id)
-
-    cursor = conn.cursor()
-    cursor.execute(str(fstr("UPDATE group_{group_id} SET user_{user_id} = user_{user_id} + 1 WHERE date = ?")), (date,))
-    conn.commit()
-
-# --- DB READ ---
-async def table_exists(cursor, table_name):
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
-    return cursor.fetchone() is not None
-
-async def print_all_data(conn):
-    print('\n--- All data ---')
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT group_id FROM groups")
-        group_ids = cur.fetchall()
-        
-        for group_id in group_ids:
-            group_id = group_id[0]
-            print(f"Data for group_{group_id}:")
-            cur.execute(str(fstr("SELECT * FROM group_{group_id}")))
-            rows = cur.fetchall()
-            # 打印表头
-            column_names = [description[0] for description in cur.description]
-            print(column_names)
-            # 打印数据行
-            if rows:
-                for row in rows:
-                    print(row)
+    rows_to_upsert: list[tuple[int, str, int, int]] = []
+    for table_name in legacy_tables:
+        m = _LEGACY_GROUP_TABLE_RE.match(table_name)
+        if not m:
+            continue
+        group_id = int(m.group(1))
+        col_info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        user_cols: list[tuple[int, int]] = []
+        date_idx: int | None = None
+        for idx, col in enumerate(col_info):
+            col_name = str(col[1])
+            if col_name == "date":
+                date_idx = idx
             else:
-                print("No data available.")
-            print()
+                um = _LEGACY_USER_COL_RE.match(col_name)
+                if um:
+                    user_cols.append((idx, int(um.group(1))))
+        if date_idx is None or not user_cols:
+            continue
 
-    except sqlite3.Error as e:
-        print(f"Error: {e}")
+        for row in conn.execute(f'SELECT * FROM "{table_name}"'):
+            date_val = str(row[date_idx] or "").strip()
+            if not date_val:
+                continue
+            for col_idx, user_id in user_cols:
+                cnt = row[col_idx]
+                if isinstance(cnt, int) and cnt > 0:
+                    rows_to_upsert.append((group_id, date_val, user_id, cnt))
 
-async def get_data_by_date(conn, group_id, date):
-    cursor = conn.cursor()
+    with conn:
+        if rows_to_upsert:
+            conn.executemany(
+                """
+                INSERT INTO citation_counts (group_id, date, user_id, count)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id, date, user_id)
+                DO UPDATE SET count = MAX(citation_counts.count, excluded.count)
+                """,
+                rows_to_upsert,
+            )
+        for table_name in legacy_tables:
+            conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+        conn.execute('DROP TABLE IF EXISTS "groups"')
 
-    if not await table_exists(cursor, f"group_{group_id}"):
-        print(f"Table group_{group_id} does not exist.")
-        return {}
+    conn.execute("VACUUM")
 
-    cursor.execute(str(fstr("SELECT * FROM group_{group_id} WHERE date = ?")), (date,))
-    row = cursor.fetchone()
-    column_names = [description[0] for description in cursor.description]
-    if row and any("_" in column_name for column_name in column_names):
-        column_names = [description[0] for description in cursor.description]
-        data_dict = {int(column_name.split('_')[1]): row[i]
-                     for i, column_name in enumerate(column_names) if "_" in column_name and row[i] > 0}
-        return dict(sorted(data_dict.items(), key=lambda item: item[1], reverse=True))
-    else:
-        print(f"No data found for group {group_id} on date {date}.")
-        return {}
 
-async def get_all_data(conn, group_id):
-    cursor = conn.cursor()
+def ensure_initialized(db_path: Path) -> Path:
+    resolved = db_path.resolve()
+    if resolved in _INITIALIZED_PATHS and resolved.exists():
+        return resolved
 
-    if not await table_exists(cursor, f"group_{group_id}"):
-        print(f"Table group_{group_id} does not exist.")
-        return {}
+    with _INIT_LOCK:
+        if resolved in _INITIALIZED_PATHS and resolved.exists():
+            return resolved
+        with _connect(resolved) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS citation_counts (
+                        group_id INTEGER NOT NULL,
+                        date TEXT NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (group_id, date, user_id)
+                    )
+                    """
+                )
+            _migrate_legacy_tables(conn)
+        _INITIALIZED_PATHS.add(resolved)
+    return resolved
 
-    cursor.execute(str(fstr("SELECT * FROM group_{group_id}")))
-    rows = cursor.fetchall()
-    column_names = [description[0] for description in cursor.description]
-    if rows and any("_" in column_name for column_name in column_names):
-        data_dict = {}
-        for row in rows:
-            for i, column_name in enumerate(column_names):
-                if "_" in column_name:
-                    user_id = int(column_name.split('_')[1])
-                    if user_id not in data_dict:
-                        data_dict[user_id] = 0
-                    data_dict[user_id] += row[i]
-        return dict(sorted(data_dict.items(), key=lambda item: item[1], reverse=True))
-    else:
-        print(f"No data found for group {group_id}.")
-        return {}
+
+def increment_citation_sync(
+    db_path: Path, group_id: int, date: datetime.date, user_id: int
+) -> None:
+    resolved = ensure_initialized(db_path)
+    with _connect(resolved) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO citation_counts (group_id, date, user_id, count)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(group_id, date, user_id)
+                DO UPDATE SET count = citation_counts.count + 1
+                """,
+                (int(group_id), date.isoformat(), int(user_id)),
+            )
+
+
+def get_counts_by_date_sync(
+    db_path: Path, group_id: int, date: datetime.date
+) -> dict[int, int]:
+    resolved = ensure_initialized(db_path)
+    with _connect(resolved) as conn:
+        rows = conn.execute(
+            """
+            SELECT user_id, count
+            FROM citation_counts
+            WHERE group_id = ? AND date = ? AND count > 0
+            ORDER BY count DESC, user_id ASC
+            """,
+            (int(group_id), date.isoformat()),
+        ).fetchall()
+    return {int(uid): int(cnt) for uid, cnt in rows}
+
+
+def get_total_counts_sync(db_path: Path, group_id: int) -> dict[int, int]:
+    resolved = ensure_initialized(db_path)
+    with _connect(resolved) as conn:
+        rows = conn.execute(
+            """
+            SELECT user_id, SUM(count) AS total_count
+            FROM citation_counts
+            WHERE group_id = ?
+            GROUP BY user_id
+            HAVING total_count > 0
+            ORDER BY total_count DESC, user_id ASC
+            """,
+            (int(group_id),),
+        ).fetchall()
+    return {int(uid): int(cnt) for uid, cnt in rows}

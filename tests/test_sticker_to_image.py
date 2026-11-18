@@ -213,6 +213,25 @@ async def test_handle_sticker_ignores_non_matching_event(sticker_to_image_module
     assert called is False
 
 
+def test_matches_sticker_event_rule_rejects_ordinary_group_messages(sticker_to_image_module):
+    module = sticker_to_image_module
+    ordinary = SimpleNamespace(
+        message_type="group",
+        to_me=False,
+        message=Message([MessageSegment.text("hello")]),
+        reply=None,
+    )
+    addressed_sticker = SimpleNamespace(
+        message_type="group",
+        to_me=True,
+        message=Message([_image_segment(sub_type="1")]),
+        reply=None,
+    )
+
+    assert module._matches_sticker_event(ordinary) is False
+    assert module._matches_sticker_event(addressed_sticker) is True
+
+
 @pytest.mark.asyncio
 async def test_handle_private_sticker_replies_with_file(sticker_to_image_module, monkeypatch):
     module = sticker_to_image_module

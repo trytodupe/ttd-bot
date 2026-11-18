@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
 from typing import Any
 
-from nonebot import get_driver, get_plugin_config, logger
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, PrivateMessageEvent
+from nonebot import get_driver, get_plugin_config, logger, on_notice
+from nonebot.adapters.onebot.v11 import (
+    Bot,
+    GroupDecreaseNoticeEvent,
+    GroupIncreaseNoticeEvent,
+    GroupMessageEvent,
+    PrivateMessageEvent,
+)
 from nonebot.plugin import PluginMetadata
 from pydantic import BaseModel
 
 GROUP_SUPERUSER_GATE_INTERFACE_VERSION = 2
 _EVENT_CACHE_LIMIT = 1024
-_event_access_cache: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+_GROUP_CACHE_TTL_SECONDS = 300.0
+_FAILURE_CACHE_TTL_SECONDS = 15.0
+# Maps (self_id, group_id) -> (allowed, expires_at_monotonic)
+_event_access_cache: OrderedDict[tuple[str, int], tuple[bool, float]] = OrderedDict()
 
 
 class Config(BaseModel):
@@ -41,20 +51,35 @@ def _configured_superusers() -> set[str]:
     return {str(user_id).strip() for user_id in configured if str(user_id).strip()}
 
 
-def _event_cache_key(bot: Bot, event: GroupMessageEvent) -> tuple[str, int, int] | None:
-    message_id = getattr(event, "message_id", None)
-    if message_id is None:
+def _group_cache_key(bot: Bot, group_id: int) -> tuple[str, int]:
+    return str(bot.self_id), int(group_id)
+
+
+def _get_cached_result(key: tuple[str, int]) -> bool | None:
+    entry = _event_access_cache.get(key)
+    if entry is None:
         return None
-    return str(bot.self_id), int(event.group_id), int(message_id)
+    allowed, expires_at = entry
+    if expires_at <= time.monotonic():
+        _event_access_cache.pop(key, None)
+        return None
+    _event_access_cache.move_to_end(key)
+    return allowed
 
 
-def _cache_result(key: tuple[str, int, int] | None, allowed: bool) -> None:
+def _cache_result(
+    key: tuple[str, int] | None, allowed: bool, *, ttl: float = _GROUP_CACHE_TTL_SECONDS
+) -> None:
     if key is None:
         return
-    _event_access_cache[key] = allowed
+    _event_access_cache[key] = (allowed, time.monotonic() + ttl)
     _event_access_cache.move_to_end(key)
     while len(_event_access_cache) > _EVENT_CACHE_LIMIT:
         _event_access_cache.popitem(last=False)
+
+
+def invalidate_group_cache(self_id: str | int, group_id: int) -> None:
+    _event_access_cache.pop((str(self_id), int(group_id)), None)
 
 
 def _matches_superuser(bot: Bot, user_id: Any, superusers: set[str]) -> bool:
@@ -64,9 +89,10 @@ def _matches_superuser(bot: Bot, user_id: Any, superusers: set[str]) -> bool:
 
 
 async def _group_has_superuser(bot: Bot, event: GroupMessageEvent) -> bool:
-    cache_key = _event_cache_key(bot, event)
-    if cache_key in _event_access_cache:
-        return _event_access_cache[cache_key]
+    cache_key = _group_cache_key(bot, event.group_id)
+    cached = _get_cached_result(cache_key)
+    if cached is not None:
+        return cached
 
     superusers = _configured_superusers()
     if not superusers:
@@ -80,7 +106,7 @@ async def _group_has_superuser(bot: Bot, event: GroupMessageEvent) -> bool:
             f"Failed to check superuser membership for group {event.group_id}",
             exc_info=True,
         )
-        _cache_result(cache_key, False)
+        _cache_result(cache_key, False, ttl=_FAILURE_CACHE_TTL_SECONDS)
         return False
 
     allowed = any(
@@ -100,7 +126,31 @@ async def event_access_allowed(bot: Bot, event: Any) -> bool:
     return False
 
 
+async def _is_superuser_membership_change(
+    bot: Bot, event: GroupIncreaseNoticeEvent | GroupDecreaseNoticeEvent
+) -> bool:
+    superusers = _configured_superusers()
+    if not superusers:
+        return False
+    return _matches_superuser(bot, event.user_id, superusers)
+
+
+_membership_notice = on_notice(
+    rule=_is_superuser_membership_change,
+    priority=1,
+    block=False,
+)
+
+
+@_membership_notice.handle()
+async def _handle_superuser_membership_change(
+    bot: Bot, event: GroupIncreaseNoticeEvent | GroupDecreaseNoticeEvent
+) -> None:
+    invalidate_group_cache(bot.self_id, event.group_id)
+
+
 __all__ = [
     "GROUP_SUPERUSER_GATE_INTERFACE_VERSION",
     "event_access_allowed",
+    "invalidate_group_cache",
 ]
