@@ -52,7 +52,7 @@ CI is disabled (`.github/workflows/ci.yml.disabled`). Docker files kept as refer
 
 ### ORM
 
-`nonebot-plugin-orm` (SQLAlchemy) is the primary ORM for most plugins. `nonebot-plugin-learning-chat` uses `nonebot-plugin-tortoise-orm` (Tortoise ORM) which was forked and fixed for tortoise 1.1.7 compat. Set `tortoise_orm_db_url` in `.env` for Tortoise-managed databases.
+`nonebot-plugin-orm` (SQLAlchemy + `asyncpg`) is the primary ORM. `src/db_tuning.py` ensures custom PostgreSQL B-Tree indexes exist on `nonebot_plugin_chatrecorder_messagerecord_v2` at startup and filters them out of `nonebot-plugin-orm`'s Alembic autogenerate checks. Retired pre-migration data and legacy dumps are archived under `/mnt/storage/ttd-bot/legacy-archive/`.
 
 ### Config
 

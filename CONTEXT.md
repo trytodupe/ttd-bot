@@ -37,11 +37,10 @@ Domain glossary and architecture reference for ttd-bot. Keeps terminology consis
 
 ### Storage Systems
 
-- **PostgreSQL** (Docker: `ttd-bot-postgres-1`, port 5432) — Primary DB. Used via `nonebot-plugin-orm` (SQLAlchemy). Also hosts Tortoise ORM tables for learning-chat
+- **PostgreSQL** (Docker: `ttd-bot-postgres-1`, `127.0.0.1:5432`) — Primary DB. Used via `nonebot-plugin-orm` (SQLAlchemy). Custom hot-path indexes on `chatrecorder` are maintained idempotently by `src/db_tuning.py`
 - **nonebot-plugin-orm** — SQLAlchemy-based ORM. Models inherit from `nonebot_plugin_orm.Model`. Sessions via `get_session()`. Migrations via `nb orm upgrade`
 - **nonebot_plugin_localstore** — Simple JSON file storage. `store.get_data_file(plugin_name=..., filename=...)`. Used by: mc_server_checker, access_request, auto_ping, auto_react, tetr_chercher
-- **SQLite** — citation_counter uses raw sqlite3 (legacy, not via ORM)
-- **Tortoise ORM** — Used only by nonebot-plugin-learning-chat (forked). Config via `tortoise_orm_db_url` in `.env`
+- **SQLite** — `citation_counter` uses a single normalized WAL-mode SQLite table (`db/citation_count.db`, offloaded via `asyncio.to_thread`)
 
 ### Scheduling
 
@@ -70,7 +69,7 @@ Additional local plugins not in the registry:
 - **keep_alive** — 续火 daily DM reminder, toggle via DM command "续火"
 
 Infrastructure plugins (in `IGNORED_PROVIDERS` in registry.py, not shown to users):
-- `nonebot_plugin_orm`, `nonebot_plugin_localstore`, `nonebot_plugin_uninfo`, `nonebot_plugin_chatrecorder`, `nonebot_plugin_datastore`, `nonebot_plugin_clovers`, `nonebot-plugin-auto-sendlike`
+- `nonebot_plugin_orm`, `nonebot_plugin_localstore`, `nonebot_plugin_uninfo`, `nonebot_plugin_chatrecorder`, `nonebot_plugin_clovers`, `nonebot-plugin-auto-sendlike`
 
 ---
 
@@ -90,9 +89,8 @@ Background:
 
 Storage:
   PostgreSQL ◄── nonebot-plugin-orm (SQLAlchemy)
-             ◄── Tortoise ORM (learning-chat only)
   JSON files ◄── nonebot_plugin_localstore
-  SQLite     ◄── citation_counter (raw sqlite3)
+  SQLite     ◄── citation_counter (WAL mode via to_thread)
 ```
 
 ---
