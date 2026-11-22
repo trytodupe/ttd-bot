@@ -32,6 +32,8 @@ class LeaguePlayerMatch:
     rd_before: float | None
     tr_after: float | None
     rd_after: float | None
+    rank_before: str | None = None
+    rank_after: str | None = None
 
     @property
     def tr_delta(self) -> float | None:
@@ -102,31 +104,46 @@ def _coerce_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _extract_tr_rd(snapshot: Any) -> tuple[float | None, float | None]:
+def _extract_snapshot(
+    snapshot: Any,
+) -> tuple[float | None, float | None, str | None]:
     if not isinstance(snapshot, dict):
-        return None, None
+        return None, None, None
     tr = _optional_float(snapshot.get("tr"))
     if tr is not None and tr < 0:
         tr = None
     rd = _optional_float(snapshot.get("rd"))
     if rd is not None and rd < 0:
         rd = None
-    return tr, rd
+    raw_rank = snapshot.get("rank")
+    rank: str | None = None
+    if isinstance(raw_rank, str):
+        cleaned_rank = raw_rank.strip().upper()
+        if cleaned_rank and cleaned_rank != "Z":
+            rank = cleaned_rank
+    return tr, rd, rank
 
 
 def _extract_league_pair(
     league_map: dict[str, Any],
     user_id: str,
-) -> tuple[float | None, float | None, float | None, float | None]:
+) -> tuple[
+    float | None,
+    float | None,
+    str | None,
+    float | None,
+    float | None,
+    str | None,
+]:
     pair = league_map.get(user_id)
     if not isinstance(pair, list) or not pair:
-        return None, None, None, None
-    before_tr, before_rd = _extract_tr_rd(pair[0])
+        return None, None, None, None, None, None
+    before_tr, before_rd, before_rank = _extract_snapshot(pair[0])
     if len(pair) >= 2:
-        after_tr, after_rd = _extract_tr_rd(pair[1])
+        after_tr, after_rd, after_rank = _extract_snapshot(pair[1])
     else:
-        after_tr, after_rd = before_tr, before_rd
-    return before_tr, before_rd, after_tr, after_rd
+        after_tr, after_rd, after_rank = before_tr, before_rd, before_rank
+    return before_tr, before_rd, before_rank, after_tr, after_rd, after_rank
 
 
 def _build_player_match(
@@ -138,7 +155,14 @@ def _build_player_match(
     wins = _coerce_int(raw_player.get("wins", 0))
     stats = raw_player.get("stats")
     stats_dict = stats if isinstance(stats, dict) else {}
-    tr_before, rd_before, tr_after, rd_after = _extract_league_pair(league_map, user_id)
+    (
+        tr_before,
+        rd_before,
+        rank_before,
+        tr_after,
+        rd_after,
+        rank_after,
+    ) = _extract_league_pair(league_map, user_id)
 
     return LeaguePlayerMatch(
         user_id=user_id,
@@ -151,6 +175,8 @@ def _build_player_match(
         rd_before=rd_before,
         tr_after=tr_after,
         rd_after=rd_after,
+        rank_before=rank_before,
+        rank_after=rank_after,
     )
 
 
@@ -250,12 +276,22 @@ def parse_recent_league_entries(
     return [parse_recent_league_entry(entry, queried_key) for entry in entries]
 
 
-def _format_rating_line(player: LeaguePlayerMatch) -> str:
-    if player.tr_after is not None:
-        if player.rd_after is not None:
-            return f"{player.username} {player.tr_after:.2f}TR (±{player.rd_after:.2f})"
-        return f"{player.username} {player.tr_after:.2f}TR"
-    return f"{player.username} 未定级"
+def _format_player_header(player: LeaguePlayerMatch) -> str:
+    if player.tr_after is None:
+        if player.rank_after:
+            return f"{player.username} {player.rank_after}段\n未定级"
+        return f"{player.username} 未定级"
+
+    name_line = (
+        f"{player.username} {player.rank_after}段"
+        if player.rank_after
+        else player.username
+    )
+    if player.rd_after is not None:
+        rating_line = f"{player.tr_after:.2f}TR (±{player.rd_after:.2f})"
+    else:
+        rating_line = f"{player.tr_after:.2f}TR"
+    return f"{name_line}\n{rating_line}"
 
 
 def _format_score_line(match: RecentLeagueMatch) -> str:
@@ -263,9 +299,9 @@ def _format_score_line(match: RecentLeagueMatch) -> str:
     max_wins = max(match.self_player.wins, match.opponent.wins)
 
     if match.result == "victory":
-        return f"{score} 获胜（FT{max_wins}）" if max_wins > 0 else f"{score} 获胜"
+        return f"{score} 获胜 （FT{max_wins}）" if max_wins > 0 else f"{score} 获胜"
     if match.result == "defeat":
-        return f"{score} 落败（FT{max_wins}）" if max_wins > 0 else f"{score} 落败"
+        return f"{score} 落败 （FT{max_wins}）" if max_wins > 0 else f"{score} 落败"
     if match.result == "dqvictory":
         return f"{score} 对手弃权判胜"
     if match.result == "dqdefeat":
@@ -297,9 +333,9 @@ def _format_stats_line(player: LeaguePlayerMatch) -> str:
 def format_match_body(match: RecentLeagueMatch) -> str:
     return "\n".join(
         [
-            _format_rating_line(match.self_player),
+            _format_player_header(match.self_player),
             "vs",
-            _format_rating_line(match.opponent),
+            _format_player_header(match.opponent),
             _format_score_line(match),
             "",
             "己方本场数据：",

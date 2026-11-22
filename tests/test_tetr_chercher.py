@@ -880,10 +880,12 @@ def test_tetl_single_match_formats_exact_template(
     expected = (
         "玩家 fluctuate 最近在 TETR.IO 的排位赛记录：\n"
         "\n"
-        "fluctuate 20636.98TR (±90.09)\n"
+        "fluctuate U段\n"
+        "20636.98TR (±90.09)\n"
         "vs\n"
-        "iamnewblol 20597.94TR (±60.85)\n"
-        "7 - 1 获胜（FT7）\n"
+        "iamnewblol U段\n"
+        "20597.94TR (±60.85)\n"
+        "7 - 1 获胜 （FT7）\n"
         "\n"
         "己方本场数据：\n"
         "100.30APM 2.49PPS 207.41VS分数 (+164.18TR)\n"
@@ -917,8 +919,11 @@ def test_tetl_single_match_defeat_preserves_queried_player_perspective(
     asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "fluctuate"))
 
     message = str(captured["message"])
-    assert "fluctuate 20298.78TR (±95.25)\nvs\nyetthechild 21331.75TR (±61.47)" in message
-    assert "3 - 7 落败（FT7）" in message
+    assert (
+        "fluctuate SS段\n20298.78TR (±95.25)\nvs\nyetthechild U段\n21331.75TR (±61.47)"
+        in message
+    )
+    assert "3 - 7 落败 （FT7）" in message
     assert "己方本场数据：\n95.25APM 2.40PPS 190.50VS分数 (-184.90TR)" in message
     assert "对方本场数据：\n110.50APM 2.80PPS 220.00VS分数 (+35.69TR)" in message
 
@@ -958,7 +963,7 @@ def test_tetl_handles_dq_null_stats_and_unranked_players(tetr_chercher_modules):
 
     parsed = parse_recent_league_entry(entry, "fluctuate")
     text = format_single_league_match(parsed)
-    assert "fluctuate 18500.00TR (±95.00)" in text
+    assert "fluctuate S+段\n18500.00TR (±95.00)" in text
     assert "rookie 未定级" in text
     assert "2 - 0 对手弃权判胜" in text
     assert "FT2" not in text
@@ -1043,9 +1048,9 @@ def test_tetl_multi_match_sends_group_forward_msg(
     assert "最近在 TETR.IO 的 2 场排位赛记录（请求 7 场，共找到 2 场）" in nodes[0]["data"]["content"]
     assert "战绩：1 胜 1 负 | TR 变化：-20.72TR" in nodes[0]["data"]["content"]
     assert nodes[1]["data"]["content"].startswith("#1  2026-11-21 23:51\n\n")
-    assert "7 - 1 获胜（FT7）" in nodes[1]["data"]["content"]
+    assert "7 - 1 获胜 （FT7）" in nodes[1]["data"]["content"]
     assert nodes[2]["data"]["content"].startswith("#2  2026-11-20 20:00\n\n")
-    assert "3 - 7 落败（FT7）" in nodes[2]["data"]["content"]
+    assert "3 - 7 落败 （FT7）" in nodes[2]["data"]["content"]
     assert finish_calls == [None]
 
 
@@ -1105,8 +1110,8 @@ def test_tetl_multi_match_private_forward_and_fallback_on_failure(
     assert api_calls[0][1]["user_id"] == 12345
     fallback = str(captured["message"])
     assert "玩家 fluctuate 最近在 TETR.IO 的 2 场排位赛记录：" in fallback
-    assert "7 - 1 获胜（FT7）" in fallback
-    assert "3 - 7 落败（FT7）" in fallback
+    assert "7 - 1 获胜 （FT7）" in fallback
+    assert "3 - 7 落败 （FT7）" in fallback
 
 
 def test_tetl_empty_records_and_unbound_and_not_found(
