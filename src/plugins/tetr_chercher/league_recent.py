@@ -346,24 +346,58 @@ def format_match_body(match: RecentLeagueMatch) -> str:
     )
 
 
-def format_single_league_match(match: RecentLeagueMatch) -> str:
-    return (
-        f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录：\n\n"
-        f"{format_match_body(match)}"
-    )
-
-
-def _format_match_timestamp(raw_ts: str | None) -> str:
+def _parse_match_datetime(raw_ts: str | None) -> datetime | None:
     if not raw_ts:
-        return ""
+        return None
     try:
         normalized = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
         dt = datetime.fromisoformat(normalized)
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(_DISPLAY_TZ)
-        return dt.strftime("%Y-%m-%d %H:%M")
     except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_DISPLAY_TZ)
+    return dt.astimezone(_DISPLAY_TZ)
+
+
+def _format_trimmed_time_delta(match_dt: datetime, now: datetime) -> str:
+    ref_now = (
+        now.replace(tzinfo=_DISPLAY_TZ)
+        if now.tzinfo is None
+        else now.astimezone(_DISPLAY_TZ)
+    )
+    elapsed_seconds = max(0, int((ref_now - match_dt).total_seconds()))
+    if elapsed_seconds < 60:
+        return f"-{elapsed_seconds}s"
+    if elapsed_seconds < 3600:
+        return f"-{elapsed_seconds // 60}m"
+    if elapsed_seconds < 86400:
+        return f"-{elapsed_seconds // 3600}h"
+    return f"-{elapsed_seconds // 86400}d"
+
+
+def _format_match_timestamp(
+    raw_ts: str | None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    match_dt = _parse_match_datetime(raw_ts)
+    if match_dt is None:
         return ""
+    ref_now = now if now is not None else datetime.now(_DISPLAY_TZ)
+    delta_text = _format_trimmed_time_delta(match_dt, ref_now)
+    return f"{match_dt.strftime('%Y-%m-%d %H:%M')} ({delta_text})"
+
+
+def format_single_league_match(
+    match: RecentLeagueMatch,
+    *,
+    now: datetime | None = None,
+) -> str:
+    header = f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录："
+    ts_text = _format_match_timestamp(match.timestamp, now=now)
+    if ts_text:
+        header = f"{header}\n比赛时间：{ts_text}"
+    return f"{header}\n\n{format_match_body(match)}"
 
 
 def format_multi_league_summary(
@@ -399,9 +433,14 @@ def format_multi_league_summary(
     return f"{header}\n战绩：{record_text}{tr_summary}"
 
 
-def _format_indexed_match(index: int, match: RecentLeagueMatch) -> str:
-    ts_text = _format_match_timestamp(match.timestamp)
-    header = f"#{index}  {ts_text}" if ts_text else f"#{index}"
+def _format_indexed_match(
+    index: int,
+    match: RecentLeagueMatch,
+    *,
+    now: datetime | None = None,
+) -> str:
+    ts_text = _format_match_timestamp(match.timestamp, now=now)
+    header = f"#{index}\n比赛时间：{ts_text}" if ts_text else f"#{index}"
     return f"{header}\n\n{format_match_body(match)}"
 
 
@@ -410,11 +449,13 @@ def build_multi_league_forward_nodes(
     *,
     requested_count: int,
     bot_self_id: str,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     uin = str(bot_self_id)
+    ref_now = now if now is not None else datetime.now(_DISPLAY_TZ)
     contents = [format_multi_league_summary(matches, requested_count)]
     contents.extend(
-        _format_indexed_match(index, match)
+        _format_indexed_match(index, match, now=ref_now)
         for index, match in enumerate(matches, start=1)
     )
     return [
@@ -433,10 +474,13 @@ def build_multi_league_forward_nodes(
 def format_multi_league_fallback_text(
     matches: Sequence[RecentLeagueMatch],
     requested_count: int,
+    *,
+    now: datetime | None = None,
 ) -> str:
+    ref_now = now if now is not None else datetime.now(_DISPLAY_TZ)
     sections = [format_multi_league_summary(matches, requested_count)]
     sections.extend(
-        _format_indexed_match(index, match)
+        _format_indexed_match(index, match, now=ref_now)
         for index, match in enumerate(matches, start=1)
     )
     return "\n\n".join(sections)

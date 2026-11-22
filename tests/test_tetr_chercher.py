@@ -853,12 +853,64 @@ def test_parse_tetl_args_rejects_invalid_count(tetr_chercher_modules, raw_args):
     assert exc_info.value.kind == "invalid_request"
 
 
+@pytest.mark.parametrize(
+    ("raw_ts", "now_iso", "expected"),
+    [
+        (
+            "2026-11-22T06:00:00Z",
+            "2026-11-22T14:00:23+08:00",
+            "2026-11-22 14:00 (-23s)",
+        ),
+        (
+            "2026-11-22T05:55:00Z",
+            "2026-11-22T14:00:00+08:00",
+            "2026-11-22 13:55 (-5m)",
+        ),
+        (
+            "2026-11-21T15:51:14.013Z",
+            "2026-11-22T12:10:00+08:00",
+            "2026-11-21 23:51 (-12h)",
+        ),
+        (
+            "2026-11-21T06:00:00Z",
+            "2026-11-22T14:00:00+08:00",
+            "2026-11-21 14:00 (-1d)",
+        ),
+        (
+            "2026-10-29T06:00:00Z",
+            "2026-11-22T14:00:00+08:00",
+            "2026-10-29 14:00 (-24d)",
+        ),
+        (None, "2026-11-22T14:00:00+08:00", ""),
+        ("invalid-ts", "2026-11-22T14:00:00+08:00", ""),
+    ],
+)
+def test_format_match_timestamp_with_trimmed_delta(
+    tetr_chercher_modules, raw_ts, now_iso, expected
+):
+    from datetime import datetime
+    from tetr_chercher.league_recent import _format_match_timestamp
+
+    now = datetime.fromisoformat(now_iso)
+    assert _format_match_timestamp(raw_ts, now=now) == expected
+
+
 def test_tetl_single_match_formats_exact_template(
     tetr_chercher_modules, tmp_path, monkeypatch
 ):
+    from datetime import datetime
+    from tetr_chercher import league_recent
+
     module, storage, _ = tetr_chercher_modules
     module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
     module.user_storage.add_user("12345", "fluctuate")
+
+    fixed_now = datetime.fromisoformat("2026-11-22T14:16:00+08:00")
+    monkeypatch.setattr(
+        module,
+        "format_single_league_match",
+        lambda match: league_recent.format_single_league_match(match, now=fixed_now),
+    )
 
     _install_fake_client(
         monkeypatch,
@@ -879,6 +931,7 @@ def test_tetl_single_match_formats_exact_template(
 
     expected = (
         "玩家 fluctuate 最近在 TETR.IO 的排位赛记录：\n"
+        "比赛时间：2026-11-21 23:51 (-14h)\n"
         "\n"
         "fluctuate U段\n"
         "20636.98TR (±90.09)\n"
@@ -1047,9 +1100,9 @@ def test_tetl_multi_match_sends_group_forward_msg(
     assert all(node["type"] == "node" and node["data"]["uin"] == "99999" for node in nodes)
     assert "最近在 TETR.IO 的 2 场排位赛记录（请求 7 场，共找到 2 场）" in nodes[0]["data"]["content"]
     assert "战绩：1 胜 1 负 | TR 变化：-20.72TR" in nodes[0]["data"]["content"]
-    assert nodes[1]["data"]["content"].startswith("#1  2026-11-21 23:51\n\n")
+    assert nodes[1]["data"]["content"].startswith("#1\n比赛时间：2026-11-21 23:51 (-")
     assert "7 - 1 获胜 （FT7）" in nodes[1]["data"]["content"]
-    assert nodes[2]["data"]["content"].startswith("#2  2026-11-20 20:00\n\n")
+    assert nodes[2]["data"]["content"].startswith("#2\n比赛时间：2026-11-20 20:00 (-")
     assert "3 - 7 落败 （FT7）" in nodes[2]["data"]["content"]
     assert finish_calls == [None]
 
