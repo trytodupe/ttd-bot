@@ -54,6 +54,7 @@ class RecentLeagueMatch:
     result: str
     self_player: LeaguePlayerMatch
     opponent: LeaguePlayerMatch
+    duration_ms: int | None = None
 
 
 def parse_tetl_args(
@@ -257,6 +258,7 @@ def parse_recent_league_entry(
 
     raw_ts = entry.get("ts")
     timestamp = str(raw_ts).strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+    duration_ms = _extract_match_duration_ms(results.get("rounds"))
 
     return RecentLeagueMatch(
         record_id=str(entry.get("_id") or ""),
@@ -264,7 +266,29 @@ def parse_recent_league_entry(
         result=result,
         self_player=self_player,
         opponent=opponent,
+        duration_ms=duration_ms,
     )
+
+
+def _extract_match_duration_ms(rounds: Any) -> int | None:
+    if not isinstance(rounds, list) or not rounds:
+        return None
+    total_ms = 0.0
+    for round_players in rounds:
+        if not isinstance(round_players, list):
+            continue
+        lifetimes = [
+            value
+            for player in round_players
+            if isinstance(player, dict)
+            and (value := _optional_float(player.get("lifetime"))) is not None
+            and value > 0
+        ]
+        if lifetimes:
+            total_ms += max(lifetimes)
+    if total_ms <= 0:
+        return None
+    return round(total_ms)
 
 
 def parse_recent_league_entries(
@@ -388,15 +412,45 @@ def _format_match_timestamp(
     return f"{match_dt.strftime('%Y-%m-%d %H:%M')} ({delta_text})"
 
 
+def _format_match_duration(duration_ms: int | None) -> str:
+    if duration_ms is None or duration_ms <= 0:
+        return ""
+    total_seconds = round(duration_ms / 1000)
+    if total_seconds <= 0:
+        return ""
+    if total_seconds >= 3600:
+        hours, rem = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(rem, 60)
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+def _format_match_time_line(
+    match: RecentLeagueMatch,
+    *,
+    now: datetime | None = None,
+) -> str:
+    ts_text = _format_match_timestamp(match.timestamp, now=now)
+    duration_text = _format_match_duration(match.duration_ms)
+    if ts_text and duration_text:
+        return f"比赛时间：{ts_text}，用时 {duration_text}"
+    if ts_text:
+        return f"比赛时间：{ts_text}"
+    if duration_text:
+        return f"比赛用时：{duration_text}"
+    return ""
+
+
 def format_single_league_match(
     match: RecentLeagueMatch,
     *,
     now: datetime | None = None,
 ) -> str:
     header = f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录："
-    ts_text = _format_match_timestamp(match.timestamp, now=now)
-    if ts_text:
-        header = f"{header}\n比赛时间：{ts_text}"
+    time_line = _format_match_time_line(match, now=now)
+    if time_line:
+        header = f"{header}\n{time_line}"
     return f"{header}\n\n{format_match_body(match)}"
 
 
@@ -439,8 +493,8 @@ def _format_indexed_match(
     *,
     now: datetime | None = None,
 ) -> str:
-    ts_text = _format_match_timestamp(match.timestamp, now=now)
-    header = f"#{index}\n比赛时间：{ts_text}" if ts_text else f"#{index}"
+    time_line = _format_match_time_line(match, now=now)
+    header = f"#{index}\n{time_line}" if time_line else f"#{index}"
     return f"{header}\n\n{format_match_body(match)}"
 
 

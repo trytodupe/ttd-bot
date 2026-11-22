@@ -697,12 +697,13 @@ def _league_entry(
     leaderboard: list[dict],
     otherusers: list[dict],
     league: dict,
+    rounds: list[list[dict]] | None = None,
 ) -> dict:
     return {
         "_id": record_id,
         "ts": ts,
         "otherusers": otherusers,
-        "results": {"leaderboard": leaderboard, "rounds": []},
+        "results": {"leaderboard": leaderboard, "rounds": rounds or []},
         "extras": {"league": league, "result": result},
     }
 
@@ -745,6 +746,10 @@ def _victory_entry() -> dict:
                 {"tr": 20597.9380, "rd": 60.8530, "rank": "u"},
             ],
         },
+        rounds=[
+            [{"id": "self_id", "lifetime": 200000}, {"id": "opp_id", "lifetime": 199500}],
+            [{"id": "self_id", "lifetime": 174282}, {"id": "opp_id", "lifetime": 174000}],
+        ],
     )
 
 
@@ -895,6 +900,22 @@ def test_format_match_timestamp_with_trimmed_delta(
     assert _format_match_timestamp(raw_ts, now=now) == expected
 
 
+@pytest.mark.parametrize(
+    ("duration_ms", "expected"),
+    [
+        (374282, "6:14"),
+        (740000, "12:20"),
+        (3725000, "1:02:05"),
+        (0, ""),
+        (None, ""),
+    ],
+)
+def test_format_match_duration(tetr_chercher_modules, duration_ms, expected):
+    from tetr_chercher.league_recent import _format_match_duration
+
+    assert _format_match_duration(duration_ms) == expected
+
+
 def test_tetl_single_match_formats_exact_template(
     tetr_chercher_modules, tmp_path, monkeypatch
 ):
@@ -931,7 +952,7 @@ def test_tetl_single_match_formats_exact_template(
 
     expected = (
         "玩家 fluctuate 最近在 TETR.IO 的排位赛记录：\n"
-        "比赛时间：2026-11-21 23:51 (-14h)\n"
+        "比赛时间：2026-11-21 23:51 (-14h)，用时 6:14\n"
         "\n"
         "fluctuate U段\n"
         "20636.98TR (±90.09)\n"
@@ -1101,8 +1122,10 @@ def test_tetl_multi_match_sends_group_forward_msg(
     assert "最近在 TETR.IO 的 2 场排位赛记录（请求 7 场，共找到 2 场）" in nodes[0]["data"]["content"]
     assert "战绩：1 胜 1 负 | TR 变化：-20.72TR" in nodes[0]["data"]["content"]
     assert nodes[1]["data"]["content"].startswith("#1\n比赛时间：2026-11-21 23:51 (-")
+    assert "，用时 6:14\n\n" in nodes[1]["data"]["content"]
     assert "7 - 1 获胜 （FT7）" in nodes[1]["data"]["content"]
     assert nodes[2]["data"]["content"].startswith("#2\n比赛时间：2026-11-20 20:00 (-")
+    assert "，用时 " not in nodes[2]["data"]["content"]
     assert "3 - 7 落败 （FT7）" in nodes[2]["data"]["content"]
     assert finish_calls == [None]
 
