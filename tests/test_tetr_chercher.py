@@ -952,7 +952,7 @@ def test_tetl_single_match_formats_exact_template(
 
     expected = (
         "玩家 fluctuate 最近在 TETR.IO 的排位赛记录：\n"
-        "比赛时间：2026-11-21 23:51 (-14h)，用时 6:14\n"
+        "比赛时间：2026-11-21 23:51 (-14h) 用时 6:14\n"
         "\n"
         "fluctuate U段\n"
         "20636.98TR (±90.09)\n"
@@ -1122,10 +1122,10 @@ def test_tetl_multi_match_sends_group_forward_msg(
     assert "最近在 TETR.IO 的 2 场排位赛记录（请求 7 场，共找到 2 场）" in nodes[0]["data"]["content"]
     assert "战绩：1 胜 1 负 | TR 变化：-20.72TR" in nodes[0]["data"]["content"]
     assert nodes[1]["data"]["content"].startswith("#1\n比赛时间：2026-11-21 23:51 (-")
-    assert "，用时 6:14\n\n" in nodes[1]["data"]["content"]
+    assert " 用时 6:14\n\n" in nodes[1]["data"]["content"]
     assert "7 - 1 获胜 （FT7）" in nodes[1]["data"]["content"]
     assert nodes[2]["data"]["content"].startswith("#2\n比赛时间：2026-11-20 20:00 (-")
-    assert "，用时 " not in nodes[2]["data"]["content"]
+    assert " 用时 " not in nodes[2]["data"]["content"]
     assert "3 - 7 落败 （FT7）" in nodes[2]["data"]["content"]
     assert finish_calls == [None]
 

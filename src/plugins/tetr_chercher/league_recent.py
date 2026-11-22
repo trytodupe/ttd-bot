@@ -434,7 +434,7 @@ def _format_match_time_line(
     ts_text = _format_match_timestamp(match.timestamp, now=now)
     duration_text = _format_match_duration(match.duration_ms)
     if ts_text and duration_text:
-        return f"比赛时间：{ts_text}，用时 {duration_text}"
+        return f"比赛时间：{ts_text} 用时 {duration_text}"
     if ts_text:
         return f"比赛时间：{ts_text}"
     if duration_text:
