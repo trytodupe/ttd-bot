@@ -684,3 +684,465 @@ def test_fetch_one_with_retry_skips_retries_for_user_not_found(
     monkeypatch.setattr(module, "fetch_user_data", fake_fetch)
     assert asyncio.run(module._fetch_one_with_retry("ghost_user")) is None
     assert calls == 1
+
+
+# ── Recent Tetra League (tetl) ───────────────────────────────────────────
+
+
+def _league_entry(
+    *,
+    record_id: str = "rec1",
+    ts: str = "2026-11-21T15:51:14.013Z",
+    result: str = "victory",
+    leaderboard: list[dict],
+    otherusers: list[dict],
+    league: dict,
+) -> dict:
+    return {
+        "_id": record_id,
+        "ts": ts,
+        "otherusers": otherusers,
+        "results": {"leaderboard": leaderboard, "rounds": []},
+        "extras": {"league": league, "result": result},
+    }
+
+
+def _victory_entry() -> dict:
+    return _league_entry(
+        record_id="rec_win",
+        ts="2026-11-21T15:51:14.013Z",
+        result="victory",
+        leaderboard=[
+            {
+                "id": "self_id",
+                "username": "fluctuate",
+                "wins": 7,
+                "stats": {
+                    "apm": 100.30157,
+                    "pps": 2.49268,
+                    "vsscore": 207.40874,
+                },
+            },
+            {
+                "id": "opp_id",
+                "username": "iamnewblol",
+                "wins": 1,
+                "stats": {
+                    "apm": 80.63198,
+                    "pps": 1.87171,
+                    "vsscore": 165.35751,
+                },
+            },
+        ],
+        otherusers=[{"id": "opp_id", "username": "iamnewblol"}],
+        league={
+            "self_id": [
+                {"tr": 20472.7968, "rd": 92.5720, "rank": "u"},
+                {"tr": 20636.9774, "rd": 90.0910, "rank": "u"},
+            ],
+            "opp_id": [
+                {"tr": 20666.9753, "rd": 60.8542, "rank": "u"},
+                {"tr": 20597.9380, "rd": 60.8530, "rank": "u"},
+            ],
+        },
+    )
+
+
+def _defeat_entry() -> dict:
+    # Winner is listed first in TETR.IO leaderboard even when queried user lost.
+    return _league_entry(
+        record_id="rec_loss",
+        ts="2026-11-20T12:00:00.000Z",
+        result="defeat",
+        leaderboard=[
+            {
+                "id": "opp2_id",
+                "username": "yetthechild",
+                "wins": 7,
+                "stats": {"apm": 110.5, "pps": 2.8, "vsscore": 220.0},
+            },
+            {
+                "id": "self_id",
+                "username": "fluctuate",
+                "wins": 3,
+                "stats": {"apm": 95.25, "pps": 2.4, "vsscore": 190.5},
+            },
+        ],
+        otherusers=[{"id": "opp2_id", "username": "yetthechild"}],
+        league={
+            "opp2_id": [
+                {"tr": 21296.06, "rd": 61.39, "rank": "u"},
+                {"tr": 21331.75, "rd": 61.47, "rank": "u"},
+            ],
+            "self_id": [
+                {"tr": 20483.68, "rd": 97.87, "rank": "u"},
+                {"tr": 20298.78, "rd": 95.25, "rank": "ss"},
+            ],
+        },
+    )
+
+
+def test_tetl_matcher_aliases_and_boundary_rule(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message
+    from nonebot.rule import TrieRule
+
+    module, _, _ = tetr_chercher_modules
+
+    tetl_commands = None
+    for checker in module.tetl_matcher.rule.checkers:
+        call = getattr(checker, "call", None)
+        cmds = getattr(call, "cmds", None)
+        if cmds is not None:
+            tetl_commands = {tuple(cmd) for cmd in cmds}
+            break
+
+    assert tetl_commands is not None
+    assert ("tetl",) in tetl_commands
+    assert ("TETL",) in tetl_commands
+    assert ("TtD", "tEtL") in tetl_commands
+
+    async def check_boundary(arg_text: str, whitespace: str | None) -> bool:
+        arg_msg = Message(arg_text) if arg_text else Message()
+        return await module._tetl_arg_boundary_rule(
+            cmd_arg=arg_msg,
+            cmd_whitespace=whitespace,
+        )
+
+    assert asyncio.run(check_boundary("", None)) is True
+    assert asyncio.run(check_boundary("fluctuate", " ")) is True
+    assert asyncio.run(check_boundary("#7", None)) is True
+    assert asyncio.run(check_boundary("#7 fluctuate", None)) is True
+    assert asyncio.run(check_boundary("foo", None)) is False
+
+    # Verify TrieRule matches tetl separately from tetr using active command_start.
+    cmd_start = next(iter(nonebot.get_driver().config.command_start), "")
+    event = SimpleNamespace(
+        get_type=lambda: "message",
+        get_message=lambda: Message(f"{cmd_start}tetl#7 fluctuate"),
+    )
+    state: dict = {}
+    parsed = TrieRule.get_value(SimpleNamespace(), event, state)
+    assert parsed["command"] == ("tetl",)
+    assert parsed["command_arg"].extract_plain_text() == "#7 fluctuate"
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_count", "expected_username"),
+    [
+        ("", 1, None),
+        ("   ", 1, None),
+        ("fluctuate", 1, "fluctuate"),
+        ("#7", 7, None),
+        ("#7 fluctuate", 7, "fluctuate"),
+        ("  #1   Fluctuate  ", 1, "Fluctuate"),
+        ("#50 player_1", 50, "player_1"),
+    ],
+)
+def test_parse_tetl_args_valid(tetr_chercher_modules, raw_args, expected_count, expected_username):
+    module, _, _ = tetr_chercher_modules
+    parsed = module.parse_tetl_args(raw_args)
+    assert parsed.count == expected_count
+    assert parsed.username == expected_username
+
+
+@pytest.mark.parametrize("raw_args", ["#", "#0", "#-3", "#51", "#abc", "#7x"])
+def test_parse_tetl_args_rejects_invalid_count(tetr_chercher_modules, raw_args):
+    module, _, _ = tetr_chercher_modules
+    with pytest.raises(module.TetrQueryError) as exc_info:
+        module.parse_tetl_args(raw_args)
+    assert exc_info.value.kind == "invalid_request"
+
+
+def test_tetl_single_match_formats_exact_template(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "fluctuate")
+
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, {"success": True, "data": {"entries": [_victory_entry()]}})],
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, ""))
+
+    expected = (
+        "玩家 fluctuate 最近在 TETR.IO 的排位赛记录：\n"
+        "\n"
+        "fluctuate 20636.98TR (±90.09)\n"
+        "vs\n"
+        "iamnewblol 20597.94TR (±60.85)\n"
+        "7 - 1 获胜（FT7）\n"
+        "\n"
+        "己方本场数据：\n"
+        "100.30APM 2.49PPS 207.41VS分数 (+164.18TR)\n"
+        "对方本场数据：\n"
+        "80.63APM 1.87PPS 165.36VS分数 (-69.04TR)"
+    )
+    assert captured["message"] == expected
+
+
+def test_tetl_single_match_defeat_preserves_queried_player_perspective(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, {"success": True, "data": {"entries": [_defeat_entry()]}})],
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "fluctuate"))
+
+    message = str(captured["message"])
+    assert "fluctuate 20298.78TR (±95.25)\nvs\nyetthechild 21331.75TR (±61.47)" in message
+    assert "3 - 7 落败（FT7）" in message
+    assert "己方本场数据：\n95.25APM 2.40PPS 190.50VS分数 (-184.90TR)" in message
+    assert "对方本场数据：\n110.50APM 2.80PPS 220.00VS分数 (+35.69TR)" in message
+
+
+def test_tetl_handles_dq_null_stats_and_unranked_players(tetr_chercher_modules):
+    from tetr_chercher.league_recent import format_single_league_match, parse_recent_league_entry
+
+    entry = _league_entry(
+        record_id="rec_dq",
+        result="dqvictory",
+        leaderboard=[
+            {
+                "id": "self_id",
+                "username": "fluctuate",
+                "wins": 2,
+                "stats": {"apm": None, "pps": None, "vsscore": None},
+            },
+            {
+                "id": "opp_id",
+                "username": "rookie",
+                "wins": 0,
+                "stats": {"apm": 0, "pps": 0, "vsscore": 0},
+            },
+        ],
+        otherusers=[{"id": "opp_id", "username": "rookie"}],
+        league={
+            "self_id": [
+                {"tr": -1, "rd": 120.0, "rank": "z"},
+                {"tr": 18500.0, "rd": 95.0, "rank": "s+"},
+            ],
+            "opp_id": [
+                {"tr": None, "rd": 250.0, "rank": "z"},
+                {"tr": None, "rd": 230.0, "rank": "z"},
+            ],
+        },
+    )
+
+    parsed = parse_recent_league_entry(entry, "fluctuate")
+    text = format_single_league_match(parsed)
+    assert "fluctuate 18500.00TR (±95.00)" in text
+    assert "rookie 未定级" in text
+    assert "2 - 0 对手弃权判胜" in text
+    assert "FT2" not in text
+    assert "-APM -PPS -VS分数 (定级)" in text
+    assert "0.00APM 0.00PPS 0.00VS分数" in text
+
+
+def test_tetl_multi_match_sends_group_forward_msg(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import GroupMessageEvent
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "fluctuate")
+
+    requested_urls: list[str] = []
+
+    class _RecordingClient(_FakeAsyncClient):
+        async def get(self, url: str):
+            requested_urls.append(url)
+            return await super().get(url)
+
+    def make_client(**kwargs):
+        return _RecordingClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {"entries": [_victory_entry(), _defeat_entry()]},
+                    },
+                )
+            ]
+        )
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", make_client)
+
+    api_calls: list[tuple[str, dict]] = []
+
+    async def fake_call_api(api: str, **kwargs):
+        api_calls.append((api, kwargs))
+        return {"message_id": 1}
+
+    finish_calls: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        finish_calls.append(message)
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999", call_api=fake_call_api)
+    event = GroupMessageEvent.model_validate(
+        {
+            "time": 1700000000,
+            "self_id": 99999,
+            "post_type": "message",
+            "sub_type": "normal",
+            "user_id": 12345,
+            "group_id": 54321,
+            "message_type": "group",
+            "message_id": 1,
+            "message": [{"type": "text", "data": {"text": "tetl#7"}}],
+            "raw_message": "tetl#7",
+            "font": 0,
+            "sender": {"user_id": 12345, "nickname": "tester"},
+        }
+    )
+
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#7"))
+
+    assert requested_urls == [
+        "https://ch.tetr.io/api/users/fluctuate/records/league/recent?limit=7"
+    ]
+    assert len(api_calls) == 1
+    api_name, payload = api_calls[0]
+    assert api_name == "send_group_forward_msg"
+    assert payload["group_id"] == 54321
+    nodes = payload["messages"]
+    assert len(nodes) == 3  # 1 summary + 2 matches
+    assert all(node["type"] == "node" and node["data"]["uin"] == "99999" for node in nodes)
+    assert "最近在 TETR.IO 的 2 场排位赛记录（请求 7 场，共找到 2 场）" in nodes[0]["data"]["content"]
+    assert "战绩：1 胜 1 负 | TR 变化：-20.72TR" in nodes[0]["data"]["content"]
+    assert nodes[1]["data"]["content"].startswith("#1  2026-11-21 23:51\n\n")
+    assert "7 - 1 获胜（FT7）" in nodes[1]["data"]["content"]
+    assert nodes[2]["data"]["content"].startswith("#2  2026-11-20 20:00\n\n")
+    assert "3 - 7 落败（FT7）" in nodes[2]["data"]["content"]
+    assert finish_calls == [None]
+
+
+def test_tetl_multi_match_private_forward_and_fallback_on_failure(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import PrivateMessageEvent
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [
+            _FakeResponse(
+                200,
+                {"success": True, "data": {"entries": [_victory_entry(), _defeat_entry()]}},
+            )
+        ],
+    )
+
+    api_calls: list[tuple[str, dict]] = []
+
+    async def failing_call_api(api: str, **kwargs):
+        api_calls.append((api, kwargs))
+        raise RuntimeError("forward rejected")
+
+    captured: dict[str, object] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999", call_api=failing_call_api)
+    event = PrivateMessageEvent.model_validate(
+        {
+            "time": 1700000000,
+            "self_id": 99999,
+            "post_type": "message",
+            "sub_type": "friend",
+            "user_id": 12345,
+            "message_type": "private",
+            "message_id": 2,
+            "message": [{"type": "text", "data": {"text": "tetl#2 fluctuate"}}],
+            "raw_message": "tetl#2 fluctuate",
+            "font": 0,
+            "sender": {"user_id": 12345, "nickname": "tester"},
+        }
+    )
+
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#2 fluctuate"))
+
+    assert len(api_calls) == 1
+    assert api_calls[0][0] == "send_private_forward_msg"
+    assert api_calls[0][1]["user_id"] == 12345
+    fallback = str(captured["message"])
+    assert "玩家 fluctuate 最近在 TETR.IO 的 2 场排位赛记录：" in fallback
+    assert "7 - 1 获胜（FT7）" in fallback
+    assert "3 - 7 落败（FT7）" in fallback
+
+
+def test_tetl_empty_records_and_unbound_and_not_found(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Unbound user
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, ""))
+    assert captured[-1] == "❌ 请先绑定账号：ttd tetr bind <id>."
+
+    # 2. Empty league records
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, {"success": True, "data": {"entries": []}})],
+    )
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "freshplayer"))
+    assert captured[-1] == "玩家 freshplayer 暂无排位赛记录。"
+
+    # 3. 404 user not found reuses PLAYER_NOT_FOUND_NOTE
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(404, {"success": False, "error": {"msg": "No such user!"}})],
+    )
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "ghost"))
+    assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
+

@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .query_errors import TetrQueryError
+
+MAX_RECENT_LEAGUE_MATCHES = 50
+FORWARD_NODE_NAME = "TETR.IO 排位记录"
+_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+@dataclass(frozen=True)
+class TetlQuery:
+    count: int
+    username: str | None
+    explicit_count: bool = False
+
+
+@dataclass(frozen=True)
+class LeaguePlayerMatch:
+    user_id: str
+    username: str
+    wins: int
+    apm: float | None
+    pps: float | None
+    vsscore: float | None
+    tr_before: float | None
+    rd_before: float | None
+    tr_after: float | None
+    rd_after: float | None
+
+    @property
+    def tr_delta(self) -> float | None:
+        if (
+            self.tr_before is None
+            or self.tr_after is None
+            or self.tr_before < 0
+            or self.tr_after < 0
+        ):
+            return None
+        return self.tr_after - self.tr_before
+
+
+@dataclass(frozen=True)
+class RecentLeagueMatch:
+    record_id: str
+    timestamp: str | None
+    result: str
+    self_player: LeaguePlayerMatch
+    opponent: LeaguePlayerMatch
+
+
+def parse_tetl_args(
+    raw_args: str,
+    *,
+    max_count: int = MAX_RECENT_LEAGUE_MATCHES,
+) -> TetlQuery:
+    stripped = raw_args.strip()
+    if not stripped:
+        return TetlQuery(count=1, username=None, explicit_count=False)
+
+    parts = stripped.split(None, 1)
+    first = parts[0]
+    if first.startswith("#"):
+        count_text = first[1:]
+        if not count_text or not count_text.isascii() or not count_text.isdigit():
+            raise TetrQueryError(
+                "invalid_request",
+                f"局数必须为 1–{max_count} 之间的正整数，例如：tetl#7 或 tetl#7 <用户名>",
+            )
+        count = int(count_text)
+        if count < 1 or count > max_count:
+            raise TetrQueryError(
+                "invalid_request",
+                f"局数范围为 1–{max_count}，例如：tetl#7 或 tetl#7 <用户名>",
+            )
+        username = parts[1].strip() if len(parts) > 1 else ""
+        return TetlQuery(count=count, username=username or None, explicit_count=True)
+
+    return TetlQuery(count=1, username=stripped, explicit_count=False)
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_tr_rd(snapshot: Any) -> tuple[float | None, float | None]:
+    if not isinstance(snapshot, dict):
+        return None, None
+    tr = _optional_float(snapshot.get("tr"))
+    if tr is not None and tr < 0:
+        tr = None
+    rd = _optional_float(snapshot.get("rd"))
+    if rd is not None and rd < 0:
+        rd = None
+    return tr, rd
+
+
+def _extract_league_pair(
+    league_map: dict[str, Any],
+    user_id: str,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    pair = league_map.get(user_id)
+    if not isinstance(pair, list) or not pair:
+        return None, None, None, None
+    before_tr, before_rd = _extract_tr_rd(pair[0])
+    if len(pair) >= 2:
+        after_tr, after_rd = _extract_tr_rd(pair[1])
+    else:
+        after_tr, after_rd = before_tr, before_rd
+    return before_tr, before_rd, after_tr, after_rd
+
+
+def _build_player_match(
+    raw_player: dict[str, Any],
+    league_map: dict[str, Any],
+) -> LeaguePlayerMatch:
+    user_id = str(raw_player.get("id") or "").strip()
+    username = str(raw_player.get("username") or user_id or "unknown").strip()
+    wins = _coerce_int(raw_player.get("wins", 0))
+    stats = raw_player.get("stats")
+    stats_dict = stats if isinstance(stats, dict) else {}
+    tr_before, rd_before, tr_after, rd_after = _extract_league_pair(league_map, user_id)
+
+    return LeaguePlayerMatch(
+        user_id=user_id,
+        username=username,
+        wins=wins,
+        apm=_optional_float(stats_dict.get("apm")),
+        pps=_optional_float(stats_dict.get("pps")),
+        vsscore=_optional_float(stats_dict.get("vsscore")),
+        tr_before=tr_before,
+        rd_before=rd_before,
+        tr_after=tr_after,
+        rd_after=rd_after,
+    )
+
+
+def _select_players(
+    leaderboard: list[dict[str, Any]],
+    other_user_ids: set[str],
+    queried_key: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Leaderboard is ordered by placement (winner first), not queried player first.
+    self_index: int | None = None
+    for idx, player in enumerate(leaderboard):
+        uname = str(player.get("username") or "").strip().lower()
+        uid = str(player.get("id") or "").strip().lower()
+        if queried_key and (uname == queried_key or uid == queried_key):
+            self_index = idx
+            break
+
+    if self_index is None and other_user_ids:
+        for idx, player in enumerate(leaderboard):
+            uid = str(player.get("id") or "").strip()
+            if uid and uid not in other_user_ids:
+                self_index = idx
+                break
+
+    if self_index is None:
+        self_index = 0
+
+    opp_index = 1 if self_index == 0 else 0
+    return leaderboard[self_index], leaderboard[opp_index]
+
+
+def parse_recent_league_entry(
+    entry: Any,
+    queried_key: str,
+) -> RecentLeagueMatch:
+    if not isinstance(entry, dict):
+        raise TetrQueryError("invalid_response", "TETR.IO 返回的对局数据格式异常")
+
+    results = entry.get("results")
+    leaderboard_raw = results.get("leaderboard") if isinstance(results, dict) else None
+    if not isinstance(leaderboard_raw, list):
+        raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少对局双方信息")
+
+    leaderboard = [p for p in leaderboard_raw if isinstance(p, dict)]
+    if len(leaderboard) < 2:
+        raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少对手信息")
+
+    other_users_raw = entry.get("otherusers")
+    other_user_ids: set[str] = set()
+    if isinstance(other_users_raw, list):
+        for other in other_users_raw:
+            if isinstance(other, dict) and other.get("id"):
+                other_user_ids.add(str(other["id"]).strip())
+
+    self_raw, opp_raw = _select_players(
+        leaderboard,
+        other_user_ids,
+        queried_key.strip().lower(),
+    )
+
+    extras = entry.get("extras")
+    extras_dict = extras if isinstance(extras, dict) else {}
+    league_raw = extras_dict.get("league")
+    league_map = league_raw if isinstance(league_raw, dict) else {}
+
+    self_player = _build_player_match(self_raw, league_map)
+    opponent = _build_player_match(opp_raw, league_map)
+
+    raw_result = extras_dict.get("result")
+    if isinstance(raw_result, str) and raw_result.strip():
+        result = raw_result.strip().lower()
+    elif self_player.wins > opponent.wins:
+        result = "victory"
+    elif self_player.wins < opponent.wins:
+        result = "defeat"
+    else:
+        result = "tie"
+
+    raw_ts = entry.get("ts")
+    timestamp = str(raw_ts).strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+
+    return RecentLeagueMatch(
+        record_id=str(entry.get("_id") or ""),
+        timestamp=timestamp,
+        result=result,
+        self_player=self_player,
+        opponent=opponent,
+    )
+
+
+def parse_recent_league_entries(
+    entries: Any,
+    queried_key: str,
+) -> list[RecentLeagueMatch]:
+    if not isinstance(entries, list):
+        raise TetrQueryError("invalid_response", "TETR.IO 返回的排位记录列表格式异常")
+    return [parse_recent_league_entry(entry, queried_key) for entry in entries]
+
+
+def _format_rating_line(player: LeaguePlayerMatch) -> str:
+    if player.tr_after is not None:
+        if player.rd_after is not None:
+            return f"{player.username} {player.tr_after:.2f}TR (±{player.rd_after:.2f})"
+        return f"{player.username} {player.tr_after:.2f}TR"
+    return f"{player.username} 未定级"
+
+
+def _format_score_line(match: RecentLeagueMatch) -> str:
+    score = f"{match.self_player.wins} - {match.opponent.wins}"
+    max_wins = max(match.self_player.wins, match.opponent.wins)
+
+    if match.result == "victory":
+        return f"{score} 获胜（FT{max_wins}）" if max_wins > 0 else f"{score} 获胜"
+    if match.result == "defeat":
+        return f"{score} 落败（FT{max_wins}）" if max_wins > 0 else f"{score} 落败"
+    if match.result == "dqvictory":
+        return f"{score} 对手弃权判胜"
+    if match.result == "dqdefeat":
+        return f"{score} 弃权判负"
+    if match.result == "tie":
+        return f"{score} 平局"
+    if match.result == "nocontest":
+        return f"{score} 无结果"
+    if match.result == "nullified":
+        return f"{score} 对局无效"
+    return f"{score} ({match.result})"
+
+
+def _format_stats_line(player: LeaguePlayerMatch) -> str:
+    apm_text = f"{player.apm:.2f}APM" if player.apm is not None else "-APM"
+    pps_text = f"{player.pps:.2f}PPS" if player.pps is not None else "-PPS"
+    vs_text = f"{player.vsscore:.2f}VS分数" if player.vsscore is not None else "-VS分数"
+
+    if player.tr_delta is not None:
+        tr_suffix = f" ({player.tr_delta:+.2f}TR)"
+    elif player.tr_after is not None and player.tr_before is None:
+        tr_suffix = " (定级)"
+    else:
+        tr_suffix = ""
+
+    return f"{apm_text} {pps_text} {vs_text}{tr_suffix}"
+
+
+def format_match_body(match: RecentLeagueMatch) -> str:
+    return "\n".join(
+        [
+            _format_rating_line(match.self_player),
+            "vs",
+            _format_rating_line(match.opponent),
+            _format_score_line(match),
+            "",
+            "己方本场数据：",
+            _format_stats_line(match.self_player),
+            "对方本场数据：",
+            _format_stats_line(match.opponent),
+        ]
+    )
+
+
+def format_single_league_match(match: RecentLeagueMatch) -> str:
+    return (
+        f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录：\n\n"
+        f"{format_match_body(match)}"
+    )
+
+
+def _format_match_timestamp(raw_ts: str | None) -> str:
+    if not raw_ts:
+        return ""
+    try:
+        normalized = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_DISPLAY_TZ)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+def format_multi_league_summary(
+    matches: Sequence[RecentLeagueMatch],
+    requested_count: int,
+) -> str:
+    actual = len(matches)
+    username = matches[0].self_player.username
+    wins = sum(1 for match in matches if match.result in ("victory", "dqvictory"))
+    losses = sum(1 for match in matches if match.result in ("defeat", "dqdefeat"))
+    other = actual - wins - losses
+
+    record_parts = [f"{wins} 胜 {losses} 负"]
+    if other:
+        record_parts.append(f"{other} 场其他")
+    record_text = " ".join(record_parts)
+
+    deltas = [
+        match.self_player.tr_delta
+        for match in matches
+        if match.self_player.tr_delta is not None
+    ]
+    tr_summary = f" | TR 变化：{sum(deltas):+.2f}TR" if deltas else ""
+
+    if actual < requested_count:
+        header = (
+            f"玩家 {username} 最近在 TETR.IO 的 {actual} 场排位赛记录"
+            f"（请求 {requested_count} 场，共找到 {actual} 场）："
+        )
+    else:
+        header = f"玩家 {username} 最近在 TETR.IO 的 {actual} 场排位赛记录："
+
+    return f"{header}\n战绩：{record_text}{tr_summary}"
+
+
+def _format_indexed_match(index: int, match: RecentLeagueMatch) -> str:
+    ts_text = _format_match_timestamp(match.timestamp)
+    header = f"#{index}  {ts_text}" if ts_text else f"#{index}"
+    return f"{header}\n\n{format_match_body(match)}"
+
+
+def build_multi_league_forward_nodes(
+    matches: Sequence[RecentLeagueMatch],
+    *,
+    requested_count: int,
+    bot_self_id: str,
+) -> list[dict[str, Any]]:
+    uin = str(bot_self_id)
+    contents = [format_multi_league_summary(matches, requested_count)]
+    contents.extend(
+        _format_indexed_match(index, match)
+        for index, match in enumerate(matches, start=1)
+    )
+    return [
+        {
+            "type": "node",
+            "data": {
+                "name": FORWARD_NODE_NAME,
+                "uin": uin,
+                "content": content,
+            },
+        }
+        for content in contents
+    ]
+
+
+def format_multi_league_fallback_text(
+    matches: Sequence[RecentLeagueMatch],
+    requested_count: int,
+) -> str:
+    sections = [format_multi_league_summary(matches, requested_count)]
+    sections.extend(
+        _format_indexed_match(index, match)
+        for index, match in enumerate(matches, start=1)
+    )
+    return "\n\n".join(sections)

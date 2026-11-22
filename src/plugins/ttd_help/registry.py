@@ -124,9 +124,15 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
     FeatureDoc(
         key="tetr",
         title="TETR.IO 查询",
-        description="绑定并查询 TETR.IO 玩家数据。",
+        description="绑定并查询 TETR.IO 玩家数据与最近排位赛记录。",
         providers=("tetr_chercher",),
-        commands=("ttd tetr bind <用户名>", "ttd tetr", "tetr"),
+        commands=(
+            "ttd tetr bind <用户名>",
+            "ttd tetr [用户名]",
+            "tetr [用户名]",
+            "tetl [用户名]",
+            "tetl#<局数> [用户名]",
+        ),
     ),
     FeatureDoc(
         key="etx",

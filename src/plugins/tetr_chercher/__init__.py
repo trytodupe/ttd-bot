@@ -8,18 +8,33 @@ import time
 from itertools import product
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 import nonebot_plugin_localstore as store
-from nonebot import CommandGroup, get_driver, get_plugin_config, on_command, require
-from nonebot.adapters.onebot.v11 import Message, MessageEvent
+from nonebot import Bot, CommandGroup, get_driver, get_plugin_config, on_command, require
+from nonebot.adapters.onebot.v11 import (
+    GroupMessageEvent,
+    Message,
+    MessageEvent,
+    PrivateMessageEvent,
+)
 from nonebot.log import logger
-from nonebot.params import CommandArg
+from nonebot.params import CommandArg, CommandWhitespace
 from nonebot.plugin import PluginMetadata
-from nonebot.rule import to_me
+from nonebot.rule import Rule, to_me
 
 from .config import Config
 from .history_storage import HistoryStorage
+from .league_recent import (
+    MAX_RECENT_LEAGUE_MATCHES,
+    RecentLeagueMatch,
+    build_multi_league_forward_nodes,
+    format_multi_league_fallback_text,
+    format_single_league_match,
+    parse_recent_league_entries,
+    parse_tetl_args,
+)
 from .query_errors import PLAYER_NOT_FOUND_NOTE, TetrQueryError, format_query_failure
 from .user_storage import UserStorage
 
@@ -28,8 +43,8 @@ from nonebot_plugin_apscheduler import scheduler  # noqa: E402
 
 __plugin_meta__ = PluginMetadata(
     name="tetr_chercher",
-    description="Query TETR.IO player stats.",
-    usage="ttd tetr bind <username> / tetr / ttd tetr",
+    description="Query TETR.IO player stats and recent Tetra League matches.",
+    usage="ttd tetr bind <username> / tetr / ttd tetr / tetl [username] / tetl#<n> [username]",
     config=Config,
 )
 
@@ -104,6 +119,26 @@ def _command_case_aliases(*commands: tuple[str, ...]) -> set[tuple[str, ...]]:
 query_matcher = on_command(
     "tetr",
     aliases=_command_case_aliases(("tetr",), ("ttd", "tetr")),
+    priority=1,
+    block=True,
+)
+
+
+async def _tetl_arg_boundary_rule(
+    cmd_arg: Message | None = CommandArg(),
+    cmd_whitespace: str | None = CommandWhitespace(),
+) -> bool:
+    if not cmd_arg:
+        return True
+    if cmd_whitespace:
+        return True
+    return cmd_arg.extract_plain_text().startswith("#")
+
+
+tetl_matcher = on_command(
+    "tetl",
+    aliases=_command_case_aliases(("tetl",), ("ttd", "tetl")) - {("tetl",)},
+    rule=Rule(_tetl_arg_boundary_rule),
     priority=1,
     block=True,
 )
@@ -365,6 +400,145 @@ async def fetch_user_data(username: str) -> dict[str, Any]:
         ) from exc
 
 
+async def fetch_recent_league_matches(
+    username: str,
+    limit: int = 1,
+) -> list[RecentLeagueMatch]:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+    if limit < 1 or limit > MAX_RECENT_LEAGUE_MATCHES:
+        raise TetrQueryError(
+            "invalid_request",
+            f"局数范围为 1–{MAX_RECENT_LEAGUE_MATCHES}",
+        )
+
+    encoded_name = quote(clean_name, safe="")
+    url = f"https://ch.tetr.io/api/users/{encoded_name}/records/league/recent?limit={limit}"
+
+    try:
+        async with _borrow_http_client() as client:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                json_data = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+
+        if not isinstance(json_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+        if not json_data.get("success"):
+            raise _failure_from_payload(json_data, 200)
+
+        raw_data = json_data.get("data")
+        if not isinstance(raw_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少排位记录")
+
+        return parse_recent_league_entries(raw_data.get("entries"), clean_name)
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] league recent fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def _send_forward_nodes(
+    bot: Bot,
+    event: MessageEvent,
+    nodes: list[dict[str, Any]],
+) -> bool:
+    if isinstance(event, GroupMessageEvent):
+        try:
+            await bot.call_api(
+                "send_group_forward_msg",
+                group_id=event.group_id,
+                messages=nodes,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                f"[Tetrio] failed to send group forward league matches: {exc!r}"
+            )
+            return False
+
+    if isinstance(event, PrivateMessageEvent):
+        try:
+            await bot.call_api(
+                "send_private_forward_msg",
+                user_id=event.user_id,
+                messages=nodes,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                f"[Tetrio] failed to send private forward league matches: {exc!r}"
+            )
+            return False
+
+    return False
+
+
+async def handle_tetl_query(
+    bot: Bot,
+    event: MessageEvent,
+    matcher: Any,
+    args: str = "",
+) -> None:
+    try:
+        query = parse_tetl_args(args)
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    uid = str(event.get_user_id())
+    if query.username:
+        username = query.username.lower()
+    elif user_storage.has_user(uid):
+        username = user_storage.get_single_user(uid)
+    else:
+        await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
+        return
+
+    try:
+        matches = await fetch_recent_league_matches(username, limit=query.count)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] league recent query {username} (limit={query.count}) "
+            f"failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    if not matches:
+        await matcher.finish(f"玩家 {username} 暂无排位赛记录。")
+        return
+
+    if query.count == 1:
+        await matcher.finish(format_single_league_match(matches[0]))
+        return
+
+    nodes = build_multi_league_forward_nodes(
+        matches,
+        requested_count=query.count,
+        bot_self_id=str(bot.self_id),
+    )
+    if await _send_forward_nodes(bot, event, nodes):
+        await matcher.finish()
+        return
+
+    await matcher.finish(format_multi_league_fallback_text(matches, query.count))
+    return
+
+
 async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> None:
     uid = str(event.get_user_id())
     arg_name = args.strip().lower()
@@ -455,6 +629,15 @@ async def _handle_bind(event: MessageEvent, args: Message = CommandArg()) -> Non
 @query_matcher.handle()
 async def _handle_query(event: MessageEvent, args: Message = CommandArg()) -> None:
     await handle_query(event, query_matcher, args.extract_plain_text())
+
+
+@tetl_matcher.handle()
+async def _handle_tetl(
+    bot: Bot,
+    event: MessageEvent,
+    args: Message = CommandArg(),
+) -> None:
+    await handle_tetl_query(bot, event, tetl_matcher, args.extract_plain_text())
 
 
 # ── scheduled background fetch ───────────────────────────────────────────
