@@ -29,7 +29,7 @@ dependencies = [
     "matplotlib>=3.7.0",
     "numpy>=1.24.0",
     "nonebot-plugin-steam-game-status @ git+https://github.com/trytodupe/nonebot_plugin_steam_game_status@ad8dd488e8ee847d0836178758722146509fa347",
-    "nonebot-plugin-parser[ytdlp] @ git+https://github.com/trytodupe/nonebot-plugin-parser@749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97",
+    "nonebot-plugin-parser[ytdlp] @ git+https://github.com/trytodupe/nonebot-plugin-parser@4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761",
     "nonebot-plugin-moellmchats @ git+https://github.com/trytodupe/nonebot-plugin-moellmchats@47744c5aec4f80150a083255dade2f86834e3970",
     "loguru>=0.7.3,<0.8",
     "pydantic-settings>=2,<3",
@@ -67,6 +67,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"

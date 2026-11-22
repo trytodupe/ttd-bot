@@ -1428,7 +1428,7 @@ default = [
 [[package]]
 name = "nonebot-plugin-parser"
 version = "2.6.7"
-source = { git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97#749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97" }
+source = { git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761#4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761" }
 dependencies = [
     { name = "aiofiles" },
     { name = "apilmoji", extra = ["rich"] },
@@ -2290,7 +2290,7 @@ requires-dist = [
     { name = "nonebot-plugin-localstore", specifier = ">=0.7.4" },
     { name = "nonebot-plugin-moellmchats", git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=47744c5aec4f80150a083255dade2f86834e3970" },
     { name = "nonebot-plugin-orm", extras = ["default"], specifier = ">=0.8.2" },
-    { name = "nonebot-plugin-parser", extras = ["ytdlp"], git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=749ddc399c38a3fe1ecedc7ebbcf17e5cf79fd97" },
+    { name = "nonebot-plugin-parser", extras = ["ytdlp"], git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761" },
     { name = "nonebot-plugin-status", git = "https://github.com/trytodupe/plugin-status?rev=b64c2a62b004e339ac4c975b63b7a6253c8abeab" },
     { name = "nonebot-plugin-steam-game-status", git = "https://github.com/trytodupe/nonebot_plugin_steam_game_status?rev=ad8dd488e8ee847d0836178758722146509fa347" },
     { name = "nonebot-plugin-uninfo", specifier = ">=0.9.0" },

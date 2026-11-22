@@ -17,7 +17,9 @@ from pydantic import BaseModel
 
 GROUP_SUPERUSER_GATE_INTERFACE_VERSION = 2
 _EVENT_CACHE_LIMIT = 1024
-_GROUP_CACHE_TTL_SECONDS = 300.0
+# Membership changes trigger immediate invalidation via GroupIncrease/Decrease
+# notices, so a 30-minute TTL avoids redundant get_group_member_list RPCs.
+_GROUP_CACHE_TTL_SECONDS = 1800.0
 _FAILURE_CACHE_TTL_SECONDS = 15.0
 # Maps (self_id, group_id) -> (allowed, expires_at_monotonic)
 _event_access_cache: OrderedDict[tuple[str, int], tuple[bool, float]] = OrderedDict()

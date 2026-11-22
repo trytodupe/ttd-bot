@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from bilibili_api.user import User
 from nonebot import logger, on_command
-from nonebot.adapters import Message
+from nonebot.adapters import Bot, Event, Message
 from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
@@ -12,22 +12,32 @@ from nonebot_plugin_uninfo import ADMIN, Session, UniSession
 from .service import initialize_uid
 from .storage import SubscriptionManager
 
+_SUB_PERMISSION = SUPERUSER | ADMIN()
+
 
 def register_commands(manager: SubscriptionManager) -> None:
+    # Check SUPERUSER | ADMIN() inside the handler rather than via matcher
+    # permission so NoneBot does not invoke uninfo RPCs on every non-matching
+    # event before evaluating the command rule.
     command = on_command(
         "sub",
         rule=to_me(),
-        permission=SUPERUSER | ADMIN(),
         priority=10,
-        block=True,
+        block=False,
     )
 
     @command.handle()
     async def handle(
+        bot: Bot,
+        event: Event,
         matcher: Matcher,
         args: Message = CommandArg(),  # noqa: B008
         session: Session = UniSession(),  # noqa: B008
     ) -> None:
+        if not await _SUB_PERMISSION(bot, event):
+            return
+        matcher.stop_propagation()
+
         if session.scene.is_private:
             await matcher.finish("订阅功能仅在群聊中可用")
 
