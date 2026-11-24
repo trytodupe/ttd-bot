@@ -1227,3 +1227,241 @@ def test_tetl_empty_records_and_unbound_and_not_found(
     asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "ghost"))
     assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
 
+
+# ── RD Decay Status (tetrd) ──────────────────────────────────────────────
+
+
+def test_tetrd_matcher_aliases_and_trie_precedence(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message
+    from nonebot.rule import TrieRule
+
+    module, _, _ = tetr_chercher_modules
+
+    tetrd_commands = None
+    force_ws = None
+    for checker in module.tetrd_matcher.rule.checkers:
+        call = getattr(checker, "call", None)
+        cmds = getattr(call, "cmds", None)
+        if cmds is not None:
+            tetrd_commands = {tuple(cmd) for cmd in cmds}
+            force_ws = getattr(call, "force_whitespace", None)
+            break
+
+    assert tetrd_commands is not None
+    assert ("tetrd",) in tetrd_commands
+    assert ("TETRD",) in tetrd_commands
+    assert ("TtD", "tEtRd") in tetrd_commands
+    assert force_ws is True
+
+    cmd_start = next(iter(nonebot.get_driver().config.command_start), "")
+    event = SimpleNamespace(
+        get_type=lambda: "message",
+        get_message=lambda: Message(f"{cmd_start}tetrd fluctuate"),
+    )
+    state: dict = {}
+    parsed = TrieRule.get_value(SimpleNamespace(), event, state)
+    assert parsed["command"] == ("tetrd",)
+    assert parsed["command_arg"].extract_plain_text() == "fluctuate"
+
+
+@pytest.mark.parametrize(
+    ("target_iso", "now_iso", "expected"),
+    [
+        ("2026-11-21T23:51:14+08:00", "2026-11-25T00:00:00+08:00", "-3d"),
+        ("2026-11-24T12:00:00+08:00", "2026-11-25T00:00:00+08:00", "-12h"),
+        ("2026-11-24T23:55:00+08:00", "2026-11-25T00:00:00+08:00", "-5m"),
+        ("2026-11-24T23:59:37+08:00", "2026-11-25T00:00:00+08:00", "-23s"),
+        ("2026-11-25T00:00:23+08:00", "2026-11-25T00:00:00+08:00", "+23s"),
+        ("2026-11-25T00:05:00+08:00", "2026-11-25T00:00:00+08:00", "+5m"),
+        ("2026-11-25T01:20:00+08:00", "2026-11-25T00:00:00+08:00", "+1h"),
+        ("2026-11-28T23:51:14+08:00", "2026-11-25T00:00:00+08:00", "+3d"),
+        ("2026-12-08T21:51:14+08:00", "2026-11-25T00:00:00+08:00", "+13d"),
+    ],
+)
+def test_format_signed_time_delta(tetr_chercher_modules, target_iso, now_iso, expected):
+    from datetime import datetime
+    from tetr_chercher.rd_decay import format_signed_time_delta
+
+    target = datetime.fromisoformat(target_iso)
+    now = datetime.fromisoformat(now_iso)
+    assert format_signed_time_delta(target, now) == expected
+
+
+def test_tetrd_formats_grace_period_sample(tetr_chercher_modules, tmp_path, monkeypatch):
+    from datetime import datetime
+    from tetr_chercher import rd_decay
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "fluctuate")
+
+    fixed_now = datetime.fromisoformat("2026-11-25T00:00:00+08:00")
+    monkeypatch.setattr(
+        module,
+        "format_rd_decay_status",
+        lambda status: rd_decay.format_rd_decay_status(status, now=fixed_now),
+    )
+
+    summary_payload = {
+        "success": True,
+        "data": {
+            "40l": {"record": {"user": {"username": "fluctuate"}}},
+            "league": {
+                "gamesplayed": 219,
+                "tr": 20636.97738480947,
+                "rd": 90.09096339346212,
+                "rank": "u",
+                "decaying": False,
+            },
+        },
+    }
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [
+            _FakeResponse(200, summary_payload),
+            _FakeResponse(200, {"success": True, "data": {"entries": [_victory_entry()]}}),
+        ],
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    monkeypatch.setattr(module.tetrd_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+    asyncio.run(module.handle_tetrd_query(event, module.tetrd_matcher, ""))
+
+    expected = (
+        "玩家 fluctuate 的 TETR.IO 排位 RD 状态：\n"
+        "\n"
+        "fluctuate U段\n"
+        "20636.98TR (±90.09)\n"
+        "当前状态：未衰减（7天宽限期内）\n"
+        "\n"
+        "最近排位：2026-11-21 23:51 (-3d)\n"
+        "开始增加：2026-11-28 23:51 (+3d)\n"
+        "预计隐藏段位 (RD>100)：2026-12-08 21:51 (+13d)"
+    )
+    assert captured["message"] == expected
+
+
+def test_tetrd_formats_decaying_hidden_placements_and_unplayed(tetr_chercher_modules):
+    from datetime import datetime
+    from tetr_chercher.rd_decay import LeagueRdStatus, format_rd_decay_status
+
+    fixed_now = datetime.fromisoformat("2026-11-25T00:00:00+08:00")
+
+    # 1. Actively decaying with RD <= 100
+    decaying_status = LeagueRdStatus(
+        username="example",
+        gamesplayed=50,
+        tr=20636.98,
+        rd=96.090963,
+        rank="U",
+        decaying=True,
+        last_match_ts="2026-11-11T15:51:14Z",
+    )
+    text_decaying = format_rd_decay_status(decaying_status, now=fixed_now)
+    assert "当前状态：衰减中（每天 +1.00 RD）" in text_decaying
+    assert "最近排位：2026-11-11 23:51 (-13d)" in text_decaying
+    assert "开始增加：2026-11-18 23:51 (-6d)" in text_decaying
+    assert "预计隐藏段位 (RD>100)：2026-11-28 21:51 (+3d)" in text_decaying
+
+    # 2. Hidden rank due to RD > 100
+    hidden_status = LeagueRdStatus(
+        username="example",
+        gamesplayed=50,
+        tr=None,
+        rd=108.5,
+        rank=None,
+        decaying=True,
+        last_match_ts="2026-10-25T15:51:14Z",
+    )
+    text_hidden = format_rd_decay_status(hidden_status, now=fixed_now)
+    assert "example 未定级\n±108.50" in text_hidden
+    assert "当前状态：衰减中（RD 已超过 100，段位已隐藏）" in text_hidden
+    assert "预计隐藏段位" not in text_hidden
+
+    # 3. In placements (< 10 games)
+    placement_status = LeagueRdStatus(
+        username="rookie",
+        gamesplayed=4,
+        tr=None,
+        rd=140.25,
+        rank=None,
+        decaying=False,
+        last_match_ts="2026-11-23T12:00:00Z",
+    )
+    text_placement = format_rd_decay_status(placement_status, now=fixed_now)
+    assert "rookie 未定级（已完成 4/10 场定级赛）\n±140.25" in text_placement
+    assert "当前状态：未衰减（7天宽限期内）" in text_placement
+    assert "预计隐藏段位" not in text_placement
+
+    # 4. No league games this season
+    unplayed_status = LeagueRdStatus(
+        username="fresh",
+        gamesplayed=0,
+        tr=None,
+        rd=None,
+        rank=None,
+        decaying=False,
+        last_match_ts=None,
+    )
+    assert format_rd_decay_status(unplayed_status, now=fixed_now) == "玩家 fresh 本赛季暂未进行排位赛。"
+
+
+def test_tetrd_degrades_gracefully_and_handles_errors(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetrd_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Unbound user
+    asyncio.run(module.handle_tetrd_query(event, module.tetrd_matcher, ""))
+    assert captured[-1] == "❌ 请先绑定账号：ttd tetr bind <id>."
+
+    # 2. Recent match fetch fails, still renders RD summary without timestamps
+    summary_payload = {
+        "success": True,
+        "data": {
+            "40l": {"record": {"user": {"username": "fluctuate"}}},
+            "league": {
+                "gamesplayed": 20,
+                "tr": 20000.0,
+                "rd": 80.0,
+                "rank": "u",
+                "decaying": False,
+            },
+        },
+    }
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, summary_payload), httpx.ConnectError("recent unavailable")],
+    )
+    asyncio.run(module.handle_tetrd_query(event, module.tetrd_matcher, "fluctuate"))
+    msg = str(captured[-1])
+    assert "fluctuate U段\n20000.00TR (±80.00)" in msg
+    assert "当前状态：未衰减（7天宽限期内）" in msg
+    assert "最近排位：" not in msg
+
+    # 3. 404 reuses PLAYER_NOT_FOUND_NOTE
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(404, {"success": False, "error": {"msg": "No such user!"}})],
+    )
+    asyncio.run(module.handle_tetrd_query(event, module.tetrd_matcher, "ghost"))
+    assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
+
+

@@ -36,6 +36,11 @@ from .league_recent import (
     parse_tetl_args,
 )
 from .query_errors import PLAYER_NOT_FOUND_NOTE, TetrQueryError, format_query_failure
+from .rd_decay import (
+    LeagueRdStatus,
+    format_rd_decay_status,
+    parse_rd_status_from_summary,
+)
 from .user_storage import UserStorage
 
 require("nonebot_plugin_apscheduler")
@@ -43,8 +48,11 @@ from nonebot_plugin_apscheduler import scheduler  # noqa: E402
 
 __plugin_meta__ = PluginMetadata(
     name="tetr_chercher",
-    description="Query TETR.IO player stats and recent Tetra League matches.",
-    usage="ttd tetr bind <username> / tetr / ttd tetr / tetl [username] / tetl#<n> [username]",
+    description="Query TETR.IO player stats, recent Tetra League matches, and RD decay status.",
+    usage=(
+        "ttd tetr bind <username> / tetr / ttd tetr / "
+        "tetl [username] / tetl#<n> [username] / tetrd [username]"
+    ),
     config=Config,
 )
 
@@ -141,6 +149,14 @@ tetl_matcher = on_command(
     rule=Rule(_tetl_arg_boundary_rule),
     priority=1,
     block=True,
+)
+
+tetrd_matcher = on_command(
+    "tetrd",
+    aliases=_command_case_aliases(("tetrd",), ("ttd", "tetrd")) - {("tetrd",)},
+    priority=1,
+    block=True,
+    force_whitespace=True,
 )
 
 
@@ -539,6 +555,131 @@ async def handle_tetl_query(
     return
 
 
+async def fetch_rd_decay_status(username: str) -> LeagueRdStatus:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+
+    encoded_name = quote(clean_name, safe="")
+    summary_url = f"https://ch.tetr.io/api/users/{encoded_name}/summaries"
+    recent_url = f"https://ch.tetr.io/api/users/{encoded_name}/records/league/recent?limit=1"
+
+    try:
+        async with _borrow_http_client() as client:
+            resp = await client.get(summary_url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                summary_json = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+
+            if not isinstance(summary_json, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+            if not summary_json.get("success"):
+                raise _failure_from_payload(summary_json, 200)
+
+            raw_summary = summary_json.get("data")
+            if not isinstance(raw_summary, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
+
+            league_raw = raw_summary.get("league")
+            gamesplayed = (
+                _coerce_int(league_raw.get("gamesplayed", 0))
+                if isinstance(league_raw, dict)
+                else 0
+            )
+
+            last_match_ts: str | None = None
+            recent_username: str | None = None
+            if gamesplayed > 0:
+                try:
+                    recent_resp = await client.get(recent_url)
+                except Exception as exc:
+                    logger.warning(f"[Tetrio] tetrd recent match fetch failed: {exc}")
+                else:
+                    if recent_resp.status_code == 200:
+                        try:
+                            recent_json = recent_resp.json()
+                        except Exception as exc:
+                            logger.warning(
+                                f"[Tetrio] tetrd recent match parse failed: {exc}"
+                            )
+                        else:
+                            if (
+                                isinstance(recent_json, dict)
+                                and recent_json.get("success")
+                                and isinstance(recent_json.get("data"), dict)
+                            ):
+                                entries = recent_json["data"].get("entries")
+                                if isinstance(entries, list) and entries:
+                                    try:
+                                        parsed_matches = parse_recent_league_entries(
+                                            entries[:1], clean_name
+                                        )
+                                    except TetrQueryError as exc:
+                                        logger.warning(
+                                            f"[Tetrio] tetrd recent match decode failed: {exc.reason}"
+                                        )
+                                    else:
+                                        if parsed_matches:
+                                            last_match_ts = parsed_matches[0].timestamp
+                                            recent_username = parsed_matches[0].self_player.username
+                    else:
+                        logger.warning(
+                            f"[Tetrio] tetrd recent match returned HTTP {recent_resp.status_code}"
+                        )
+
+        return parse_rd_status_from_summary(
+            raw_summary,
+            fallback_username=clean_name,
+            last_match_ts=last_match_ts,
+            recent_username=recent_username,
+        )
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] rd decay fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def handle_tetrd_query(
+    event: MessageEvent,
+    matcher: Any,
+    args: str = "",
+) -> None:
+    uid = str(event.get_user_id())
+    arg_name = args.strip().lower()
+
+    if arg_name:
+        username = arg_name
+    elif user_storage.has_user(uid):
+        username = user_storage.get_single_user(uid)
+    else:
+        await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
+        return
+
+    try:
+        status = await fetch_rd_decay_status(username)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] tetrd query {username} failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    await matcher.finish(format_rd_decay_status(status))
+    return
+
+
 async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> None:
     uid = str(event.get_user_id())
     arg_name = args.strip().lower()
@@ -638,6 +779,11 @@ async def _handle_tetl(
     args: Message = CommandArg(),
 ) -> None:
     await handle_tetl_query(bot, event, tetl_matcher, args.extract_plain_text())
+
+
+@tetrd_matcher.handle()
+async def _handle_tetrd(event: MessageEvent, args: Message = CommandArg()) -> None:
+    await handle_tetrd_query(event, tetrd_matcher, args.extract_plain_text())
 
 
 # ── scheduled background fetch ───────────────────────────────────────────
