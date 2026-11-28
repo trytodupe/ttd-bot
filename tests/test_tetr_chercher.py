@@ -214,6 +214,21 @@ def test_handle_bind_saves_username(tetr_chercher_modules, tmp_path, monkeypatch
 # ── Query: no binding ───────────────────────────────────────────────────
 
 
+_EXPECTED_MISSING_BINDING_NOTE = (
+    "❌ 请先绑定账号：ttd tetr bind <id>.\n\n"
+    "你说得对，TETR.IO 是一款由 osk 开发的免费在线多人俄罗斯方块游戏，于 2020 年 3 月发布。"
+    "它以现代美术风格、流畅的操作手感和高竞技性著称，核心特色是拥有名为 "
+    "TETRA LEAGUE 的排位匹配系统，让全球玩家能实时对战。\n"
+    "游戏支持 Windows、macOS 和 Linux，可直接在浏览器游玩或下载桌面客户端。"
+    "模式涵盖排位 1v1、爬楼“QUICK PLAY”，以及 40 行、两分钟闪电战等单机挑战。"
+)
+
+
+def test_missing_binding_note_is_hardcoded(tetr_chercher_modules):
+    module, _, _ = tetr_chercher_modules
+    assert module.MISSING_BINDING_NOTE == _EXPECTED_MISSING_BINDING_NOTE
+
+
 def test_handle_query_requires_binding(tetr_chercher_modules, tmp_path, monkeypatch):
     module, storage, _ = tetr_chercher_modules
     module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
@@ -229,7 +244,7 @@ def test_handle_query_requires_binding(tetr_chercher_modules, tmp_path, monkeypa
         module.handle_query(SimpleNamespace(get_user_id=lambda: 12345), module.query_matcher)
     )
 
-    assert captured == {"message": "❌ 请先绑定账号：ttd tetr bind <id>."}
+    assert captured == {"message": _EXPECTED_MISSING_BINDING_NOTE}
 
 
 # ── Query: full stats format ─────────────────────────────────────────────
@@ -1207,7 +1222,7 @@ def test_tetl_empty_records_and_unbound_and_not_found(
 
     # 1. Unbound user
     asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, ""))
-    assert captured[-1] == "❌ 请先绑定账号：ttd tetr bind <id>."
+    assert captured[-1] == _EXPECTED_MISSING_BINDING_NOTE
 
     # 2. Empty league records
     _install_fake_client(
@@ -1428,7 +1443,7 @@ def test_tetrd_degrades_gracefully_and_handles_errors(
 
     # 1. Unbound user
     asyncio.run(module.handle_tetrd_query(event, module.tetrd_matcher, ""))
-    assert captured[-1] == "❌ 请先绑定账号：ttd tetr bind <id>."
+    assert captured[-1] == _EXPECTED_MISSING_BINDING_NOTE
 
     # 2. Recent match fetch fails, still renders RD summary without timestamps
     summary_payload = {

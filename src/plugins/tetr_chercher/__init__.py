@@ -35,7 +35,12 @@ from .league_recent import (
     parse_recent_league_entries,
     parse_tetl_args,
 )
-from .query_errors import PLAYER_NOT_FOUND_NOTE, TetrQueryError, format_query_failure
+from .query_errors import (
+    MISSING_BINDING_NOTE,
+    PLAYER_NOT_FOUND_NOTE,
+    TetrQueryError,
+    format_query_failure,
+)
 from .rd_decay import (
     LeagueRdStatus,
     format_rd_decay_status,
@@ -521,7 +526,7 @@ async def handle_tetl_query(
     elif user_storage.has_user(uid):
         username = user_storage.get_single_user(uid)
     else:
-        await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
+        await matcher.finish(MISSING_BINDING_NOTE)
         return
 
     try:
@@ -664,7 +669,7 @@ async def handle_tetrd_query(
     elif user_storage.has_user(uid):
         username = user_storage.get_single_user(uid)
     else:
-        await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
+        await matcher.finish(MISSING_BINDING_NOTE)
         return
 
     try:
@@ -689,7 +694,7 @@ async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> Non
     elif user_storage.has_user(uid):
         username = user_storage.get_single_user(uid)
     else:
-        await matcher.finish("❌ 请先绑定账号：ttd tetr bind <id>.")
+        await matcher.finish(MISSING_BINDING_NOTE)
         return
 
     try:
