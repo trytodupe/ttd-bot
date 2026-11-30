@@ -356,12 +356,17 @@ async def test_history_paginates_signed_anchors_and_excludes_cabbages_own_messag
 
 async def test_cabbage_notices_inform_llm_without_consuming_its_own_window(runtime):
     from nonebot.adapters.onebot.v11 import Event
+    from nonebot.adapters.onebot.v11.bot import _check_at_me
+
     module, bot, tracker = runtime
     original_ids = [entry.message_id for entry in tracker.entries]
-    await module._observe_event(bot, group_event(
+    escape = group_event(
         "[CQ:at,qq=1940196378] 你在50%的禁言概率下逃过一劫，下一次复读的禁言概率就是75%了。",
         user_id=1335734629,
-    ))
+    )
+    _check_at_me(bot, escape)
+    assert all(segment.type != "at" for segment in escape.message)
+    await module._observe_event(bot, escape)
     assert tracker.notices[-1]["kind"] == "escape"
     assert [entry.message_id for entry in tracker.entries] == original_ids
     await module._observe_event(bot, Event.model_validate(dict(
@@ -371,6 +376,61 @@ async def test_cabbage_notices_inform_llm_without_consuming_its_own_window(runti
     context = module._provide_llm_context(bot, group_event("豆包你好"))
     assert '"duration":7200' in context
     assert '"kind":"ban"' in context
+
+
+async def test_model_text_response_chooses_its_own_suffix(runtime, monkeypatch):
+    from nonebot_plugin_moellmchats.moe_llm import MoeLlm
+
+    _, bot, tracker = runtime
+    trigger = group_event("豆包25乘4是多少", message_id=-1234)
+    raw = "[CQ:reply,id=-1234]100"
+    for index in range(5):
+        tracker.observe(1000 + index, raw, user_id=100)
+    sent = []
+
+    async def send(actual_bot, api, **data):
+        sent.append(str(data["message"]))
+        return {"message_id": 2000 + len(sent)}
+
+    monkeypatch.setattr(bot.adapter, "_call_api", send)
+    chat = MoeLlm(bot, trigger, {"text": ["25乘4是多少"], "images": []})
+    await chat._send_text_response("100")
+    await chat._send_text_response("100!")
+    await bot.send_group_msg(group_id=136312506, message=raw)
+    assert sent == [raw, raw + "!", raw + "!"]
+    assert [entry.raw for entry in tracker.entries[-3:]] == sent
+
+
+async def test_chat_formats_original_mentions_faces_and_quoted_markdown(runtime, monkeypatch):
+    from nonebot.adapters.onebot.v11.bot import _check_at_me, _check_reply
+    from nonebot_plugin_moellmchats.utils import format_message
+
+    _, bot, _ = runtime
+
+    async def call_api(actual_bot, api, **data):
+        if api == "get_msg":
+            return {
+                "time": 1794720400, "message_type": "group", "message_id": -1234, "real_id": 1234,
+                "sender": {"user_id": 100, "nickname": "author"},
+                "message": [
+                    {"type": "markdown", "data": {"content": "Question text"}},
+                    {"type": "face", "data": {"id": "41"}},
+                ],
+            }
+        assert api == "get_group_member_info"
+        return {"nickname": "author"}
+
+    monkeypatch.setattr(bot.adapter, "_call_api", call_api)
+    event = group_event("[CQ:at,qq=1940196378][CQ:face,id=325]")
+    _check_at_me(bot, event)
+    assert (await format_message(event, bot))["text"] == ["@你（机器人）", "[QQ表情:325]"]
+
+    event = group_event("[CQ:reply,id=-1234][CQ:at,qq=100] 这是什么呀")
+    await _check_reply(bot, event)
+    assert [segment.type for segment in event.message] == ["text"]
+    formatted = await format_message(event, bot)
+    assert formatted["reply"] == "[Markdown: Question text][QQ表情:41]"
+    assert formatted["user_refs"][-1]["user_id"] == "100"
 
 
 async def test_segment_arrays_and_auto_escape_are_preserved(runtime):

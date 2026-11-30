@@ -16,6 +16,7 @@ require("nonebot_plugin_moellmchats")
 
 import nonebot_plugin_localstore as store
 from nonebot_plugin_moellmchats.group_context import register_group_context_provider
+from nonebot_plugin_moellmchats.outbound import is_model_reply
 
 from .llm_context import build_context, build_status
 from .rules import CABBAGE_ID, GROUP_ID, WINDOW_SIZE, format_probability
@@ -171,11 +172,14 @@ async def _observe_event(bot: Bot, event: Event) -> None:
             return
         if entry["user_id"] != CABBAGE_ID:
             tracker.observe(**entry)
-        message = _as_message(payload.get("message") or [])
         if (
             entry["user_id"] == CABBAGE_ID
             and "逃过一劫" in entry["raw"]
-            and any(segment.type == "at" and str(segment.data.get("qq")) == str(bot.self_id) for segment in message)
+            and isinstance(event, GroupMessageEvent)
+            and any(
+                segment.type == "at" and str(segment.data.get("qq")) == str(bot.self_id)
+                for segment in event.original_message
+            )
         ):
             tracker.record_notice("escape", text=entry["raw"][:240])
         _schedule_save(bot.self_id)
@@ -209,8 +213,16 @@ async def _protect_send(bot: Bot, api: str, data: dict[str, Any]) -> None:
         return
     tracker = _get_tracker(bot)
     raw = _outgoing_raw(data)
-    risk = tracker.assess(raw)
-    if risk.protect:
+    if is_model_reply():
+        without_suffix = raw.rstrip("!！")
+        risk = tracker.assess(without_suffix)
+        if risk.protect:
+            logger.info(
+                f"Cabbage guard observed group {GROUP_ID} model reply: repeat={risk.count}, "
+                f"probability={format_probability(risk.probability)}, "
+                f"model_added_suffix={raw != without_suffix}, complete={tracker.complete}"
+            )
+    elif (risk := tracker.assess(raw)).protect:
         value = data["message"]
         data["message"] = value + "!" if isinstance(value, str) else _as_message(value) + MessageSegment.text("!")
         raw = _outgoing_raw(data)

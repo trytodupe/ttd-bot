@@ -1393,7 +1393,7 @@ wheels = [
 [[package]]
 name = "nonebot-plugin-moellmchats"
 version = "0.17.9"
-source = { git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=47744c5aec4f80150a083255dade2f86834e3970#47744c5aec4f80150a083255dade2f86834e3970" }
+source = { git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=d6fbd53e90fcf9f41a85d931f4ffb5dd88642b47#d6fbd53e90fcf9f41a85d931f4ffb5dd88642b47" }
 dependencies = [
     { name = "aiohttp" },
     { name = "nonebot-adapter-onebot" },
@@ -2288,7 +2288,7 @@ requires-dist = [
     { name = "nonebot-plugin-deer-pipe", git = "https://github.com/trytodupe/nonebot-plugin-deer-pipe?rev=46fd3c6aab020474388b62c49af6c4028cf5dd79" },
     { name = "nonebot-plugin-groupmate-waifu", specifier = ">=0.27" },
     { name = "nonebot-plugin-localstore", specifier = ">=0.7.4" },
-    { name = "nonebot-plugin-moellmchats", git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=47744c5aec4f80150a083255dade2f86834e3970" },
+    { name = "nonebot-plugin-moellmchats", git = "https://github.com/trytodupe/nonebot-plugin-moellmchats?rev=d6fbd53e90fcf9f41a85d931f4ffb5dd88642b47" },
     { name = "nonebot-plugin-orm", extras = ["default"], specifier = ">=0.8.2" },
     { name = "nonebot-plugin-parser", extras = ["ytdlp"], git = "https://github.com/trytodupe/nonebot-plugin-parser?rev=4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761" },
     { name = "nonebot-plugin-status", git = "https://github.com/trytodupe/plugin-status?rev=b64c2a62b004e339ac4c975b63b7a6253c8abeab" },

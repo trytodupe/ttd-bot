@@ -30,7 +30,7 @@ dependencies = [
     "numpy>=1.24.0",
     "nonebot-plugin-steam-game-status @ git+https://github.com/trytodupe/nonebot_plugin_steam_game_status@ad8dd488e8ee847d0836178758722146509fa347",
     "nonebot-plugin-parser[ytdlp] @ git+https://github.com/trytodupe/nonebot-plugin-parser@4ffe08b959371e0cb09faf9e6ecc6c4a14e3d761",
-    "nonebot-plugin-moellmchats @ git+https://github.com/trytodupe/nonebot-plugin-moellmchats@47744c5aec4f80150a083255dade2f86834e3970",
+    "nonebot-plugin-moellmchats @ git+https://github.com/trytodupe/nonebot-plugin-moellmchats@d6fbd53e90fcf9f41a85d931f4ffb5dd88642b47",
     "loguru>=0.7.3,<0.8",
     "pydantic-settings>=2,<3",
 ]
