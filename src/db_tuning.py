@@ -60,6 +60,14 @@ async def ensure_chatrecorder_indexes() -> None:
                 return
             for stmt in _STARTUP_INDEX_STATEMENTS:
                 await session.execute(text(stmt))
+            preload = (
+                await session.scalar(text("SHOW shared_preload_libraries")) or ""
+            )
+            if "pg_stat_statements" in preload:
+                async with session.begin_nested():
+                    await session.execute(
+                        text("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+                    )
             await session.commit()
     except Exception as exc:
         logger.warning(f"Skipped chatrecorder index check: {exc}")

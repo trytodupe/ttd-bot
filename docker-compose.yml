@@ -10,6 +10,9 @@ services:
       -c checkpoint_completion_target=0.9
       -c random_page_cost=1.1
       -c effective_io_concurrency=200
+      -c shared_preload_libraries=pg_stat_statements
+      -c pg_stat_statements.track=top
+      -c track_io_timing=on
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ttd_bot}
       POSTGRES_USER: ${POSTGRES_USER:-ttd_bot}
