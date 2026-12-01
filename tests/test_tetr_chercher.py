@@ -1480,3 +1480,146 @@ def test_tetrd_degrades_gracefully_and_handles_errors(
     assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
 
 
+# ── teth (TR history chart) ──────────────────────────────────────────────
+
+
+def test_teth_matcher_aliases_and_whitespace_rule(tetr_chercher_modules):
+    module, _, _ = tetr_chercher_modules
+    cmd_checkers = [
+        checker.call
+        for checker in module.teth_matcher.rule.checkers
+        if hasattr(checker.call, "cmds")
+    ]
+    assert len(cmd_checkers) == 1
+    cmds = set(cmd_checkers[0].cmds)
+    assert ("teth",) in cmds
+    assert ("TETH",) in cmds
+    assert ("ttd", "teth") in cmds
+    assert ("TTD", "Teth") in cmds
+    assert cmd_checkers[0].force_whitespace is True
+
+
+def test_parse_league_flow_and_filter_recent_points(tetr_chercher_modules):
+    from datetime import datetime, timezone
+    from tetr_chercher.league_graph import filter_recent_points, parse_league_flow
+
+    start_dt = datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc)
+    start_ms = int(start_dt.timestamp() * 1000)
+    day_ms = 86_400_000
+
+    payload = {
+        "startTime": start_ms,
+        "points": [
+            [0, 1, 18000, 17950],
+            [40 * day_ms, 2, 18500, 18600],
+            [70 * day_ms, 1, 19200, 19100],
+            [80 * day_ms, 1, -1, 19000],  # unranked TR filtered out
+        ],
+    }
+    flow = parse_league_flow(payload, "example")
+    assert flow.username == "example"
+    assert len(flow.points) == 3
+    assert [p.tr for p in flow.points] == [18000.0, 18500.0, 19200.0]
+
+    now = datetime(2026, 11, 20, 0, 0, 0, tzinfo=timezone.utc)
+    recent = filter_recent_points(flow.points, days=30, now=now)
+    assert len(recent) == 1
+    assert recent[0].tr == 19200.0
+
+
+def test_render_league_tr_chart_produces_png_for_multi_single_and_stale_recent(
+    tetr_chercher_modules,
+):
+    from datetime import datetime, timedelta, timezone
+    from tetr_chercher.league_graph import (
+        LeagueFlowData,
+        LeagueFlowPoint,
+        render_league_tr_chart,
+    )
+
+    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Multi-point spanning > 30d and within 30d
+    multi_flow = LeagueFlowData(
+        username="example",
+        points=(
+            LeagueFlowPoint(now - timedelta(days=200), 1, 15000.0, 14900.0),
+            LeagueFlowPoint(now - timedelta(days=90), 2, 17500.0, 17600.0),
+            LeagueFlowPoint(now - timedelta(days=15), 1, 18200.0, 18100.0),
+            LeagueFlowPoint(now - timedelta(days=2), 1, 18950.0, 18800.0),
+        ),
+    )
+    png_multi = render_league_tr_chart(multi_flow, now=now)
+    assert png_multi.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(png_multi) > 10_000
+
+    # Single point older than 30d (exercises single-point S2 + empty recent panel)
+    single_stale_flow = LeagueFlowData(
+        username="rookie",
+        points=(LeagueFlowPoint(now - timedelta(days=60), 1, 12000.0, 12100.0),),
+    )
+    png_single = render_league_tr_chart(single_stale_flow, now=now)
+    assert png_single.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_handle_teth_query_sends_image_and_handles_edge_cases(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.teth_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Unbound user
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, ""))
+    assert captured[-1] == _EXPECTED_MISSING_BINDING_NOTE
+
+    # 2. Empty points -> text notice
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, {"success": True, "data": {"startTime": 0, "points": []}})],
+    )
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, "fresh"))
+    assert captured[-1] == "玩家 fresh 本赛季暂无已定级排位赛记录。"
+
+    # 3. Valid points -> sends image MessageSegment
+    module.user_storage.add_user("12345", "bound_user")
+    valid_payload = {
+        "success": True,
+        "data": {
+            "startTime": 1_760_000_000_000,
+            "points": [
+                [0, 1, 19000, 18900],
+                [86_400_000, 1, 19250, 19100],
+            ],
+        },
+    }
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, valid_payload)],
+    )
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, ""))
+    assert isinstance(captured[-1], MessageSegment)
+    assert captured[-1].type == "image"
+
+    # 4. 404 -> PLAYER_NOT_FOUND_NOTE
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(404, {"success": False, "error": {"msg": "No such user!"}})],
+    )
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, "ghost"))
+    assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
+
+
+

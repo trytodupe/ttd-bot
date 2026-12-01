@@ -17,6 +17,7 @@ from nonebot.adapters.onebot.v11 import (
     GroupMessageEvent,
     Message,
     MessageEvent,
+    MessageSegment,
     PrivateMessageEvent,
 )
 from nonebot.log import logger
@@ -26,6 +27,11 @@ from nonebot.rule import Rule, to_me
 
 from .config import Config
 from .history_storage import HistoryStorage
+from .league_graph import (
+    LeagueFlowData,
+    parse_league_flow,
+    render_league_tr_chart,
+)
 from .league_recent import (
     MAX_RECENT_LEAGUE_MATCHES,
     RecentLeagueMatch,
@@ -53,10 +59,13 @@ from nonebot_plugin_apscheduler import scheduler  # noqa: E402
 
 __plugin_meta__ = PluginMetadata(
     name="tetr_chercher",
-    description="Query TETR.IO player stats, recent Tetra League matches, and RD decay status.",
+    description=(
+        "Query TETR.IO player stats, recent Tetra League matches, "
+        "RD decay status, and TR history charts."
+    ),
     usage=(
         "ttd tetr bind <username> / tetr / ttd tetr / "
-        "tetl [username] / tetl#<n> [username] / tetrd [username]"
+        "tetl [username] / tetl#<n> [username] / tetrd [username] / teth [username]"
     ),
     config=Config,
 )
@@ -159,6 +168,14 @@ tetl_matcher = on_command(
 tetrd_matcher = on_command(
     "tetrd",
     aliases=_command_case_aliases(("tetrd",), ("ttd", "tetrd")) - {("tetrd",)},
+    priority=1,
+    block=True,
+    force_whitespace=True,
+)
+
+teth_matcher = on_command(
+    "teth",
+    aliases=_command_case_aliases(("teth",), ("ttd", "teth")) - {("teth",)},
     priority=1,
     block=True,
     force_whitespace=True,
@@ -685,6 +702,85 @@ async def handle_tetrd_query(
     return
 
 
+async def fetch_league_flow(username: str) -> LeagueFlowData:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+
+    encoded_name = quote(clean_name, safe="")
+    url = f"https://ch.tetr.io/api/labs/leagueflow/{encoded_name}"
+
+    try:
+        async with _borrow_http_client() as client:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                json_data = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+
+        if not isinstance(json_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+        if not json_data.get("success"):
+            raise _failure_from_payload(json_data, 200)
+
+        return parse_league_flow(json_data.get("data"), clean_name)
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] league flow fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def handle_teth_query(
+    event: MessageEvent,
+    matcher: Any,
+    args: str = "",
+) -> None:
+    uid = str(event.get_user_id())
+    arg_name = args.strip().lower()
+
+    if arg_name:
+        username = arg_name
+    elif user_storage.has_user(uid):
+        username = user_storage.get_single_user(uid)
+    else:
+        await matcher.finish(MISSING_BINDING_NOTE)
+        return
+
+    try:
+        flow = await fetch_league_flow(username)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] teth query {username} failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    if not flow.points:
+        await matcher.finish(f"玩家 {flow.username} 本赛季暂无已定级排位赛记录。")
+        return
+
+    try:
+        chart_bytes = await asyncio.to_thread(render_league_tr_chart, flow)
+    except Exception as exc:
+        logger.exception(f"[Tetrio] teth chart render failed for {username}: {exc}")
+        await matcher.finish(f"❌ 生成 TR 历史曲线失败：{type(exc).__name__}: {exc}")
+        return
+
+    await matcher.finish(MessageSegment.image(chart_bytes))
+    return
+
+
 async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> None:
     uid = str(event.get_user_id())
     arg_name = args.strip().lower()
@@ -789,6 +885,11 @@ async def _handle_tetl(
 @tetrd_matcher.handle()
 async def _handle_tetrd(event: MessageEvent, args: Message = CommandArg()) -> None:
     await handle_tetrd_query(event, tetrd_matcher, args.extract_plain_text())
+
+
+@teth_matcher.handle()
+async def _handle_teth(event: MessageEvent, args: Message = CommandArg()) -> None:
+    await handle_teth_query(event, teth_matcher, args.extract_plain_text())
 
 
 # ── scheduled background fetch ───────────────────────────────────────────
