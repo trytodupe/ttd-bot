@@ -29,7 +29,9 @@ from .config import Config
 from .history_storage import HistoryStorage
 from .league_graph import (
     LeagueFlowData,
+    TethTarget,
     parse_league_flow,
+    parse_teth_args,
     render_league_tr_chart,
 )
 from .league_recent import (
@@ -741,39 +743,85 @@ async def fetch_league_flow(username: str) -> LeagueFlowData:
         ) from exc
 
 
+def _resolve_teth_target(target: TethTarget, sender_uid: str) -> tuple[str | None, str | None]:
+    if target.username:
+        return target.username, None
+    lookup_uid = target.qq_id or sender_uid
+    if user_storage.has_user(lookup_uid):
+        return user_storage.get_single_user(lookup_uid), None
+    if lookup_uid == sender_uid:
+        return None, MISSING_BINDING_NOTE
+    return None, "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+
+async def _fetch_league_flows(usernames: list[str]) -> list[LeagueFlowData]:
+    if len(usernames) == 1:
+        return [await fetch_league_flow(usernames[0])]
+
+    async def _fetch_labeled(name: str) -> LeagueFlowData:
+        try:
+            return await fetch_league_flow(name)
+        except TetrQueryError as exc:
+            raise TetrQueryError(exc.kind, f"{name}: {exc.reason}") from exc
+
+    async with _borrow_http_client() as shared_client:
+        token = _BATCH_CLIENT.set(shared_client)
+        try:
+            return list(await asyncio.gather(*(_fetch_labeled(name) for name in usernames)))
+        finally:
+            _BATCH_CLIENT.reset(token)
+
+
 async def handle_teth_query(
     event: MessageEvent,
     matcher: Any,
-    args: str = "",
+    args: Message | str = "",
 ) -> None:
-    uid = str(event.get_user_id())
-    arg_name = args.strip().lower()
-
-    if arg_name:
-        username = arg_name
-    elif user_storage.has_user(uid):
-        username = user_storage.get_single_user(uid)
-    else:
-        await matcher.finish(MISSING_BINDING_NOTE)
+    try:
+        query = parse_teth_args(args)
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
         return
 
+    uid = str(event.get_user_id())
+    primary_name, primary_err = _resolve_teth_target(query.primary, uid)
+    if primary_err or not primary_name:
+        await matcher.finish(primary_err or MISSING_BINDING_NOTE)
+        return
+
+    usernames = [primary_name]
+    if query.opponent is not None:
+        opponent_name, opponent_err = _resolve_teth_target(query.opponent, uid)
+        if opponent_err or not opponent_name:
+            await matcher.finish(opponent_err or "❌ 目标用户尚未绑定 TETR.IO 账号。")
+            return
+        if opponent_name != primary_name:
+            usernames.append(opponent_name)
+
     try:
-        flow = await fetch_league_flow(username)
+        flows = await _fetch_league_flows(usernames)
     except TetrQueryError as exc:
         logger.warning(
-            f"[Tetrio] teth query {username} failed ({exc.kind}): {exc.reason}"
+            f"[Tetrio] teth query {','.join(usernames)} failed ({exc.kind}): {exc.reason}"
         )
         await matcher.finish(format_query_failure(exc))
         return
 
-    if not flow.points:
-        await matcher.finish(f"玩家 {flow.username} 本赛季暂无已定级排位赛记录。")
+    if not any(flow.points for flow in flows):
+        if len(flows) == 1:
+            await matcher.finish(f"玩家 {flows[0].username} 本赛季暂无已定级排位赛记录。")
+        else:
+            await matcher.finish(
+                f"玩家 {flows[0].username} 与 {flows[1].username} 本赛季均暂无已定级排位赛记录。"
+            )
         return
 
     try:
-        chart_bytes = await asyncio.to_thread(render_league_tr_chart, flow)
+        chart_bytes = await asyncio.to_thread(render_league_tr_chart, flows)
     except Exception as exc:
-        logger.exception(f"[Tetrio] teth chart render failed for {username}: {exc}")
+        logger.exception(
+            f"[Tetrio] teth chart render failed for {','.join(usernames)}: {exc}"
+        )
         await matcher.finish(f"❌ 生成 TR 历史曲线失败：{type(exc).__name__}: {exc}")
         return
 
@@ -889,7 +937,7 @@ async def _handle_tetrd(event: MessageEvent, args: Message = CommandArg()) -> No
 
 @teth_matcher.handle()
 async def _handle_teth(event: MessageEvent, args: Message = CommandArg()) -> None:
-    await handle_teth_query(event, teth_matcher, args.extract_plain_text())
+    await handle_teth_query(event, teth_matcher, args)
 
 
 # ── scheduled background fetch ───────────────────────────────────────────

@@ -133,7 +133,8 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
             "tetl [用户名]",
             "tetl#<局数> [用户名]",
             "tetrd [用户名]",
-            "teth [用户名]",
+            "teth [用户名/@用户]",
+            "teth [用户名/@用户] vs <用户名/@用户>",
         ),
     ),
     FeatureDoc(

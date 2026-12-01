@@ -1622,4 +1622,169 @@ def test_handle_teth_query_sends_image_and_handles_edge_cases(
     assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
 
 
+def test_parse_teth_args_single_vs_and_at_segments(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+    from tetr_chercher.league_graph import TethQuery, TethTarget, parse_teth_args
+    from tetr_chercher.query_errors import TetrQueryError
+
+    # Single modes
+    assert parse_teth_args("") == TethQuery(primary=TethTarget())
+    assert parse_teth_args("Alice") == TethQuery(primary=TethTarget(username="alice"))
+    assert parse_teth_args(Message([MessageSegment.at("99999")])) == TethQuery(
+        primary=TethTarget(qq_id="99999")
+    )
+
+    # vs modes
+    assert parse_teth_args("vs Bob") == TethQuery(
+        primary=TethTarget(),
+        opponent=TethTarget(username="bob"),
+    )
+    assert parse_teth_args(
+        Message([MessageSegment.text("VS "), MessageSegment.at("88888")])
+    ) == TethQuery(
+        primary=TethTarget(),
+        opponent=TethTarget(qq_id="88888"),
+    )
+    assert parse_teth_args(
+        Message(
+            [
+                MessageSegment.at("11111"),
+                MessageSegment.text(" vs "),
+                MessageSegment.text("Charlie"),
+            ]
+        )
+    ) == TethQuery(
+        primary=TethTarget(qq_id="11111"),
+        opponent=TethTarget(username="charlie"),
+    )
+
+    # Invalid inputs
+    for bad in (
+        "vs",
+        "alice vs",
+        "alice bob",
+        "alice vs bob vs charlie",
+        Message([MessageSegment.text("vs "), MessageSegment.at("all")]),
+    ):
+        with pytest.raises(TetrQueryError) as exc_info:
+            parse_teth_args(bad)
+        assert exc_info.value.kind == "invalid_request"
+
+
+def test_render_league_tr_chart_supports_vs_and_partial_empty(tetr_chercher_modules):
+    from datetime import datetime, timedelta, timezone
+    from tetr_chercher.league_graph import (
+        LeagueFlowData,
+        LeagueFlowPoint,
+        render_league_tr_chart,
+    )
+
+    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    flow_a = LeagueFlowData(
+        username="alpha",
+        points=(
+            LeagueFlowPoint(now - timedelta(days=120), 1, 18000.0, 17900.0),
+            LeagueFlowPoint(now - timedelta(days=10), 1, 19500.0, 19400.0),
+            LeagueFlowPoint(now - timedelta(days=1), 1, 20100.0, 20000.0),
+        ),
+    )
+    flow_b = LeagueFlowData(
+        username="beta",
+        points=(
+            LeagueFlowPoint(now - timedelta(days=150), 1, 17000.0, 17100.0),
+            LeagueFlowPoint(now - timedelta(days=5), 2, 18800.0, 18900.0),
+        ),
+    )
+    flow_empty = LeagueFlowData(username="gamma", points=())
+
+    png_both = render_league_tr_chart([flow_a, flow_b], now=now)
+    assert png_both.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(png_both) > 10_000
+
+    # Partial empty: render whoever has data
+    png_partial = render_league_tr_chart([flow_a, flow_empty], now=now)
+    assert png_partial.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_handle_teth_vs_flow_and_at_resolution(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "alice")
+    module.user_storage.add_user("67890", "bob")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.teth_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. teth vs @unbound -> clear unbound target error
+    asyncio.run(
+        module.handle_teth_query(
+            event,
+            module.teth_matcher,
+            Message([MessageSegment.text("vs "), MessageSegment.at("99999")]),
+        )
+    )
+    assert captured[-1] == "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+    # 2. teth vs @bob where bob has 0 games -> still renders chart (whoever has data)
+    payload_alice = {
+        "success": True,
+        "data": {
+            "startTime": 1_760_000_000_000,
+            "points": [[0, 1, 19000, 18900], [86_400_000, 1, 19300, 19200]],
+        },
+    }
+    payload_empty = {"success": True, "data": {"startTime": 0, "points": []}}
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, payload_alice), _FakeResponse(200, payload_empty)],
+    )
+    asyncio.run(
+        module.handle_teth_query(
+            event,
+            module.teth_matcher,
+            Message([MessageSegment.text("vs "), MessageSegment.at("67890")]),
+        )
+    )
+    assert isinstance(captured[-1], MessageSegment)
+    assert captured[-1].type == "image"
+
+    # 3. Both empty -> text notice
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, payload_empty), _FakeResponse(200, payload_empty)],
+    )
+    asyncio.run(
+        module.handle_teth_query(event, module.teth_matcher, "alice vs bob")
+    )
+    assert captured[-1] == "玩家 alice 与 bob 本赛季均暂无已定级排位赛记录。"
+
+    # 4. Single @user lookup
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, payload_alice)],
+    )
+    asyncio.run(
+        module.handle_teth_query(
+            event,
+            module.teth_matcher,
+            Message([MessageSegment.at("67890")]),
+        )
+    )
+    assert isinstance(captured[-1], MessageSegment)
+    assert captured[-1].type == "image"
+
+
+
 
