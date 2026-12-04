@@ -19,10 +19,11 @@ from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule, to_me
 
 from .client import CocApiClient, CocApiError, CocAuthError, CocMaintenanceError
-from .config import Config
+from .config import Config, UserReminderConfig
 from .formatter import (
     decide_poll_notification,
     format_bindings_list,
+    format_user_reminder_message,
     format_war_message,
 )
 from .models import normalize_tag
@@ -331,6 +332,59 @@ async def run_scheduled_poll() -> None:
             decision.on_sent()
 
 
+async def run_user_reminder(reminder: UserReminderConfig) -> None:
+    if not plugin_config.coc_war_api_token.strip():
+        logger.debug("Skipping CoC user reminder: COC_WAR_API_TOKEN is empty")
+        return
+
+    async with _POLL_LOCK:
+        bots = [b for b in get_bots().values() if isinstance(b, Bot)]
+        if not bots:
+            logger.warning("Skipping CoC user reminder: no connected OneBot V11 bot")
+            return
+
+        try:
+            report = await api_client.fetch_war_report(force_refresh=True)
+        except CocApiError as exc:
+            logger.warning(
+                "Scheduled CoC user reminder failed for qq={} group={}: {}",
+                reminder.qq_id,
+                reminder.group_id,
+                exc,
+            )
+            return
+
+        async with _STORAGE_LOCK:
+            bindings = binding_store.all_bindings()
+
+        message = format_user_reminder_message(
+            report,
+            bindings,
+            target_qq=reminder.qq_id,
+        )
+        if message is None:
+            logger.info(
+                "CoC user reminder skipped for qq={} group={} (no pending attacks)",
+                reminder.qq_id,
+                reminder.group_id,
+            )
+            return
+
+        bot = bots[0]
+        try:
+            await bot.send_group_msg(
+                group_id=reminder.group_id,
+                message=message,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to send CoC user reminder for qq={} group={}: {}",
+                reminder.qq_id,
+                reminder.group_id,
+                exc,
+            )
+
+
 @driver.on_startup
 async def _register_coc_war_job() -> None:
     if not plugin_config.coc_war_poll_enabled:
@@ -351,6 +405,26 @@ async def _register_coc_war_job() -> None:
         plugin_config.coc_war_poll_hours,
         plugin_config.coc_war_poll_minute,
     )
+
+    for idx, reminder in enumerate(plugin_config.coc_war_user_reminders):
+        job_id = f"coc_war_user_reminder_{idx}_{reminder.group_id}_{reminder.qq_id}"
+        scheduler.add_job(
+            run_user_reminder,
+            trigger="cron",
+            hour=reminder.hours,
+            minute=reminder.minute,
+            args=[reminder],
+            id=job_id,
+            replace_existing=True,
+            misfire_grace_time=300,
+        )
+        logger.info(
+            "Registered CoC user reminder cron job (qq={}, group={}, hours={}, minute={})",
+            reminder.qq_id,
+            reminder.group_id,
+            reminder.hours,
+            reminder.minute,
+        )
 
 
 @driver.on_shutdown

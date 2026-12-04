@@ -211,3 +211,41 @@ def format_bindings_list(
         qq_part = f"{display_name}({item.qq_id})" if display_name else str(item.qq_id)
         lines.append(f"- {item.tag}{name_part} -> QQ {qq_part}")
     return "\n".join(lines)
+
+
+def format_user_reminder_message(
+    report: WarReport,
+    bindings: Mapping[str, PlayerBinding],
+    *,
+    target_qq: int,
+    now: datetime | None = None,
+) -> Message | None:
+    war = report.active_war
+    if war is None or war.state != "inWar":
+        return None
+
+    user_unattacked = [
+        member
+        for member in war.unattacked_members
+        if (binding := bindings.get(member.tag)) is not None
+        and binding.qq_id == target_qq
+    ]
+    if not user_unattacked:
+        return None
+
+    current = now or datetime.now(timezone.utc)
+    remaining = war.time_remaining(current)
+    rem_text = format_duration(remaining) if remaining is not None else "未知"
+
+    lines = [
+        f" [{_war_label(war)}] vs {war.opponent_name}，剩余 {rem_text}，你有未出刀账号：",
+    ]
+    for member in user_unattacked:
+        rem_suffix = (
+            f" (剩{member.remaining_attacks}刀)"
+            if war.attacks_per_member > 1
+            else ""
+        )
+        lines.append(f"- #{member.map_position} {member.name} ({member.tag}){rem_suffix}")
+
+    return Message(MessageSegment.at(target_qq)) + MessageSegment.text("\n".join(lines))

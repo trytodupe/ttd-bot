@@ -1,4 +1,22 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class UserReminderConfig(BaseModel):
+    qq_id: int
+    group_id: int
+    hours: str = "8,20"
+    minute: int = 0
+
+
+def _default_user_reminders() -> list[UserReminderConfig]:
+    return [
+        UserReminderConfig(
+            qq_id=2591482572,
+            group_id=712531032,
+            hours="8,20",
+            minute=0,
+        )
+    ]
 
 
 class Config(BaseModel):
@@ -14,3 +32,6 @@ class Config(BaseModel):
     coc_war_min_cache_seconds: int = 60
     coc_war_max_cache_seconds: int = 600
     coc_war_ack_emoji_id: str = "124"
+    coc_war_user_reminders: list[UserReminderConfig] = Field(
+        default_factory=_default_user_reminders
+    )

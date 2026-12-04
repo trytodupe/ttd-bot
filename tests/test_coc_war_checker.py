@@ -43,6 +43,7 @@ CocMaintenanceError = _client.CocMaintenanceError
 decide_poll_notification = _formatter.decide_poll_notification
 format_bindings_list = _formatter.format_bindings_list
 format_war_message = _formatter.format_war_message
+format_user_reminder_message = _formatter.format_user_reminder_message
 WarInfo = _models.WarInfo
 WarMember = _models.WarMember
 WarReport = _models.WarReport
@@ -400,3 +401,94 @@ def test_poll_notification_rules_and_mentions(tmp_path: Path):
     dd1.on_sent()
     dd2 = decide_poll_notification(done_report, state_store, bindings, now=now)
     assert dd2.message is None
+
+
+def test_user_reminder_message(tmp_path: Path):
+    now = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    b_store = BindingStore(tmp_path / "bindings.json")
+    b_store.bind("#GPVYUQUR8", 2591482572, player_name="The Shock & Awe")
+    b_store.bind("#G08PGQUYL", 2591482572, player_name="The Vogues")
+    b_store.bind("#GL9G8RY00", 2859692397, player_name="OtherUser")
+    bindings = b_store.all_bindings()
+
+    # Not in war -> None
+    assert (
+        format_user_reminder_message(
+            WarReport(clan_tag="#2LL0PRJGU", active_war=None),
+            bindings,
+            target_qq=2591482572,
+            now=now,
+        )
+        is None
+    )
+
+    # inWar where target has 1 attacked and 1 unattacked account
+    war = WarInfo(
+        kind="cwl",
+        war_key="cwl:#WAR_REM",
+        state="inWar",
+        clan_tag="#2LL0PRJGU",
+        clan_name="CN & WORLD",
+        opponent_tag="#OPP2",
+        opponent_name="Srbija",
+        team_size=3,
+        attacks_per_member=1,
+        clan_stars=3,
+        opponent_stars=3,
+        clan_attacks=1,
+        start_time=now - timedelta(hours=20),
+        end_time=now + timedelta(hours=4),
+        members=(
+            WarMember("#GPVYUQUR8", "The Shock & Awe", 1, 1, 1),
+            WarMember("#G08PGQUYL", "The Vogues", 2, 0, 1),
+            WarMember("#GL9G8RY00", "OtherUser", 3, 0, 1),
+        ),
+        round_number=2,
+        war_tag="#WAR_REM",
+    )
+    msg = format_user_reminder_message(
+        WarReport(clan_tag="#2LL0PRJGU", active_war=war),
+        bindings,
+        target_qq=2591482572,
+        now=now,
+    )
+    assert msg is not None
+    at_segs = [seg for seg in msg if seg.type == "at"]
+    assert len(at_segs) == 1 and str(at_segs[0].data["qq"]) == "2591482572"
+    plain = msg.extract_plain_text()
+    assert "The Vogues" in plain
+    assert "The Shock & Awe" not in plain
+    assert "OtherUser" not in plain
+
+    # If target already attacked all accounts -> None
+    war_done = WarInfo(
+        kind="cwl",
+        war_key="cwl:#WAR_REM2",
+        state="inWar",
+        clan_tag="#2LL0PRJGU",
+        clan_name="CN & WORLD",
+        opponent_tag="#OPP2",
+        opponent_name="Srbija",
+        team_size=2,
+        attacks_per_member=1,
+        clan_stars=3,
+        opponent_stars=3,
+        clan_attacks=1,
+        start_time=now - timedelta(hours=20),
+        end_time=now + timedelta(hours=4),
+        members=(
+            WarMember("#GPVYUQUR8", "The Shock & Awe", 1, 1, 1),
+            WarMember("#GL9G8RY00", "OtherUser", 3, 0, 1),
+        ),
+        round_number=2,
+        war_tag="#WAR_REM2",
+    )
+    assert (
+        format_user_reminder_message(
+            WarReport(clan_tag="#2LL0PRJGU", active_war=war_done),
+            bindings,
+            target_qq=2591482572,
+            now=now,
+        )
+        is None
+    )
