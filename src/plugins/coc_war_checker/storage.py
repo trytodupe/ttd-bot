@@ -6,8 +6,9 @@ import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from .models import normalize_tag
+from .models import WarReport, normalize_tag
 
 
 class BindingError(Exception):
@@ -42,7 +43,7 @@ class PlayerBinding:
     updated_at: str = ""
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
@@ -54,6 +55,18 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class BindingStore:
@@ -147,21 +160,33 @@ class PollStateStore:
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def _load(self) -> dict[str, list[str]]:
+    def _load(self) -> dict[str, Any]:
+        default: dict[str, Any] = {
+            "notified_preparation": [],
+            "notified_all_attacked": [],
+            "anchor_time": None,
+            "known_windows": [],
+        }
         if not self.path.exists():
-            return {"notified_preparation": [], "notified_all_attacked": []}
+            return default
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {"notified_preparation": [], "notified_all_attacked": []}
+            return default
+        if not isinstance(raw, dict):
+            return default
         prep = raw.get("notified_preparation")
         done = raw.get("notified_all_attacked")
+        anchor = raw.get("anchor_time")
+        windows = raw.get("known_windows")
         return {
             "notified_preparation": [str(x) for x in prep] if isinstance(prep, list) else [],
             "notified_all_attacked": [str(x) for x in done] if isinstance(done, list) else [],
+            "anchor_time": str(anchor) if isinstance(anchor, str) and anchor else None,
+            "known_windows": [w for w in windows if isinstance(w, dict)] if isinstance(windows, list) else [],
         }
 
-    def _save(self, state: dict[str, list[str]]) -> None:
+    def _save(self, state: dict[str, Any]) -> None:
         _atomic_write_json(self.path, state)
 
     def has_notified_preparation(self, war_key: str) -> bool:
@@ -183,3 +208,59 @@ class PollStateStore:
         keys.append(war_key)
         state["notified_all_attacked"] = keys[-self._MAX_HISTORY :]
         self._save(state)
+
+    def get_schedule_state(
+        self,
+    ) -> tuple[datetime | None, list[tuple[str, datetime, datetime]]]:
+        state = self._load()
+        anchor_dt = _parse_iso_utc(state.get("anchor_time"))
+        windows: list[tuple[str, datetime, datetime]] = []
+        for item in state.get("known_windows") or []:
+            wkey = str(item.get("war_key") or "")
+            s_dt = _parse_iso_utc(item.get("start_time"))
+            e_dt = _parse_iso_utc(item.get("end_time"))
+            if wkey and s_dt is not None and e_dt is not None:
+                windows.append((wkey, s_dt, e_dt))
+        return anchor_dt, windows
+
+    def update_schedule_from_report(
+        self,
+        report: WarReport,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        state = self._load()
+
+        wars = [w for w in (report.active_war, report.next_preparation) if w is not None]
+        if wars:
+            latest_start: datetime | None = None
+            new_windows: list[dict[str, str]] = []
+            for war in wars:
+                if war.start_time is not None and war.end_time is not None:
+                    s_utc = war.start_time.astimezone(timezone.utc)
+                    e_utc = war.end_time.astimezone(timezone.utc)
+                    new_windows.append(
+                        {
+                            "war_key": war.war_key,
+                            "start_time": s_utc.isoformat(),
+                            "end_time": e_utc.isoformat(),
+                        }
+                    )
+                    if latest_start is None or s_utc > latest_start:
+                        latest_start = s_utc
+            if latest_start is not None:
+                state["anchor_time"] = latest_start.isoformat()
+            state["known_windows"] = new_windows
+            self._save(state)
+            return
+
+        # No active war: keep existing anchor_time intact, prune expired windows only.
+        kept_windows: list[dict[str, str]] = []
+        for item in state.get("known_windows") or []:
+            e_dt = _parse_iso_utc(item.get("end_time"))
+            if e_dt is not None and e_dt > current:
+                kept_windows.append(item)
+        if kept_windows != state.get("known_windows"):
+            state["known_windows"] = kept_windows
+            self._save(state)

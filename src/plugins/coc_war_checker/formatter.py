@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
 from .models import WarInfo, WarReport, format_duration
+from .scheduler_logic import TZ_UTC8
 from .storage import PlayerBinding, PollStateStore
 
 
@@ -14,6 +15,12 @@ from .storage import PlayerBinding, PollStateStore
 class PollDecision:
     message: Message | None
     on_sent: Callable[[], None]
+
+
+def _format_local_minute(dt: datetime | None) -> str:
+    if dt is None:
+        return ""
+    return dt.astimezone(TZ_UTC8).strftime("%m-%d %H:%M")
 
 
 def _war_label(war: WarInfo) -> str:
@@ -36,7 +43,8 @@ def _format_in_war_section(
 
     lines = [
         f"[{_war_label(war)}] vs {war.opponent_name} ({war.opponent_tag})",
-        f"状态：战斗中 | 剩余：{rem_text}",
+        f"状态：战斗中 | 剩余：{rem_text}"
+        + (f"（{_format_local_minute(war.end_time)} 截止）" if war.end_time else ""),
         f"比分：{war.clan_stars} : {war.opponent_stars} | 已出刀：{war.clan_attacks}/{war.total_attacks}",
     ]
 
@@ -77,7 +85,9 @@ def _format_preparation_section(war: WarInfo, *, now: datetime) -> Message:
     rem_text = format_duration(remaining) if remaining is not None else "未知"
     lines = [
         f"[{_war_label(war)} 备战] vs {war.opponent_name} ({war.opponent_tag})",
-        f"状态：备战中 | {rem_text}后开战 | 规模：{war.team_size}v{war.team_size}",
+        f"状态：备战中 | {rem_text}后开战"
+        + (f"（{_format_local_minute(war.start_time)}）" if war.start_time else "")
+        + f" | 规模：{war.team_size}v{war.team_size}",
     ]
     return Message(MessageSegment.text("\n".join(lines)))
 
@@ -178,10 +188,17 @@ def decide_poll_notification(
     if not send_active and not send_next_prep:
         return PollDecision(message=None, on_sent=lambda: None)
 
+    should_mention = False
+    if send_active and active.state == "inWar" and not active.is_all_attacked:
+        if active.end_time is not None:
+            should_mention = (active.end_time - current) <= timedelta(hours=12, minutes=5)
+        elif active.start_time is not None:
+            should_mention = (current - active.start_time) >= timedelta(hours=11, minutes=55)
+
     message = format_war_message(
         report,
         bindings,
-        mention_unattacked=True,
+        mention_unattacked=should_mention,
         now=current,
         include_active=send_active,
         include_next_preparation=send_next_prep,
@@ -238,7 +255,9 @@ def format_user_reminder_message(
     rem_text = format_duration(remaining) if remaining is not None else "未知"
 
     lines = [
-        f" [{_war_label(war)}] vs {war.opponent_name}，剩余 {rem_text}，你有未出刀账号：",
+        f" [{_war_label(war)}] vs {war.opponent_name}，剩余 {rem_text}"
+        + (f"（{_format_local_minute(war.end_time)} 截止）" if war.end_time else "")
+        + "，你有未出刀账号：",
     ]
     for member in user_unattacked:
         rem_suffix = (

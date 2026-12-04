@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 
 from nonebot import (
@@ -27,6 +28,7 @@ from .formatter import (
     format_war_message,
 )
 from .models import normalize_tag
+from .scheduler_logic import TZ_UTC8, compute_next_poll_time
 from .storage import (
     BindingConflictError,
     BindingNotFoundError,
@@ -142,6 +144,9 @@ async def _handle_war_query(*, mention_unattacked: bool) -> Message | str:
 
     async with _STORAGE_LOCK:
         bindings = binding_store.all_bindings()
+        poll_state_store.update_schedule_from_report(report)
+        if plugin_config.coc_war_poll_enabled:
+            _schedule_next_main_poll()
 
     return format_war_message(
         report,
@@ -293,43 +298,104 @@ async def handle_coc_binds(bot: Bot, event: GroupMessageEvent) -> None:
     )
 
 
+def _schedule_next_main_poll(*, now: datetime | None = None) -> datetime:
+    current = now or datetime.now(timezone.utc)
+    anchor_time, known_windows = poll_state_store.get_schedule_state()
+    next_run = compute_next_poll_time(
+        current,
+        anchor_time=anchor_time,
+        known_windows=known_windows,
+        buffer_seconds=plugin_config.coc_war_align_buffer_seconds,
+        fallback_hours=plugin_config.coc_war_poll_hours,
+        fallback_minute=plugin_config.coc_war_poll_minute,
+        quiet_start_hour=plugin_config.coc_war_quiet_start_hour,
+        quiet_end_hour=plugin_config.coc_war_quiet_end_hour,
+        quiet_catchup_min_gap_hours=plugin_config.coc_war_quiet_catchup_min_gap_hours,
+    )
+    scheduler.add_job(
+        run_scheduled_poll,
+        trigger="date",
+        run_date=next_run,
+        id=_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=300,
+    )
+    local_str = next_run.astimezone(TZ_UTC8).strftime("%Y-%m-%d %H:%M:%S")
+    anchor_str = (
+        anchor_time.astimezone(TZ_UTC8).strftime("%m-%d %H:%M")
+        if anchor_time is not None
+        else "fallback"
+    )
+    logger.info(
+        "Scheduled next CoC war poll at {} (UTC+8) [anchor={}]",
+        local_str,
+        anchor_str,
+    )
+    return next_run
+
+
+async def _bootstrap_anchor_if_missing() -> None:
+    if not plugin_config.coc_war_api_token.strip():
+        return
+    async with _STORAGE_LOCK:
+        anchor_time, _ = poll_state_store.get_schedule_state()
+    if anchor_time is not None:
+        return
+    try:
+        report = await api_client.fetch_war_report(force_refresh=True)
+    except CocApiError as exc:
+        logger.warning("Initial CoC anchor sync failed (using fallback schedule): {}", exc)
+        return
+    async with _STORAGE_LOCK:
+        poll_state_store.update_schedule_from_report(report)
+        _schedule_next_main_poll()
+
+
 async def run_scheduled_poll() -> None:
     if not plugin_config.coc_war_api_token.strip():
         logger.debug("Skipping CoC war poll: COC_WAR_API_TOKEN is empty")
+        async with _STORAGE_LOCK:
+            _schedule_next_main_poll()
         return
 
-    async with _POLL_LOCK:
-        bots = [b for b in get_bots().values() if isinstance(b, Bot)]
-        if not bots:
-            logger.warning("Skipping CoC war poll: no connected OneBot V11 bot")
-            return
+    try:
+        async with _POLL_LOCK:
+            bots = [b for b in get_bots().values() if isinstance(b, Bot)]
+            if not bots:
+                logger.warning("Skipping CoC war poll: no connected OneBot V11 bot")
+                return
 
-        try:
-            report = await api_client.fetch_war_report(force_refresh=True)
-        except CocApiError as exc:
-            logger.warning("Scheduled CoC war poll failed: {}", exc)
-            return
+            try:
+                report = await api_client.fetch_war_report(force_refresh=True)
+            except CocApiError as exc:
+                logger.warning("Scheduled CoC war poll failed: {}", exc)
+                return
 
-        async with _STORAGE_LOCK:
-            bindings = binding_store.all_bindings()
-            decision = decide_poll_notification(report, poll_state_store, bindings)
+            async with _STORAGE_LOCK:
+                poll_state_store.update_schedule_from_report(report)
+                bindings = binding_store.all_bindings()
+                decision = decide_poll_notification(report, poll_state_store, bindings)
 
-        if decision.message is None:
-            logger.info("CoC war poll skipped (already notified for current state)")
-            return
+            if decision.message is None:
+                logger.info("CoC war poll skipped (already notified for current state)")
+                return
 
-        bot = bots[0]
-        try:
-            await bot.send_group_msg(
-                group_id=plugin_config.coc_war_group_id,
-                message=decision.message,
-            )
-        except Exception as exc:
-            logger.warning("Failed to send scheduled CoC war message: {}", exc)
-            return
+            bot = bots[0]
+            try:
+                await bot.send_group_msg(
+                    group_id=plugin_config.coc_war_group_id,
+                    message=decision.message,
+                )
+            except Exception as exc:
+                logger.warning("Failed to send scheduled CoC war message: {}", exc)
+                return
 
-        async with _STORAGE_LOCK:
-            decision.on_sent()
+            async with _STORAGE_LOCK:
+                decision.on_sent()
+    finally:
+        if plugin_config.coc_war_poll_enabled:
+            async with _STORAGE_LOCK:
+                _schedule_next_main_poll()
 
 
 async def run_user_reminder(reminder: UserReminderConfig) -> None:
@@ -391,20 +457,9 @@ async def _register_coc_war_job() -> None:
         logger.info("CoC war checker scheduled poll is disabled")
         return
 
-    scheduler.add_job(
-        run_scheduled_poll,
-        trigger="cron",
-        hour=plugin_config.coc_war_poll_hours,
-        minute=plugin_config.coc_war_poll_minute,
-        id=_JOB_ID,
-        replace_existing=True,
-        misfire_grace_time=300,
-    )
-    logger.info(
-        "Registered CoC war checker cron job (hours={}, minute={})",
-        plugin_config.coc_war_poll_hours,
-        plugin_config.coc_war_poll_minute,
-    )
+    async with _STORAGE_LOCK:
+        _schedule_next_main_poll()
+    asyncio.create_task(_bootstrap_anchor_if_missing())
 
     for idx, reminder in enumerate(plugin_config.coc_war_user_reminders):
         job_id = f"coc_war_user_reminder_{idx}_{reminder.group_id}_{reminder.qq_id}"

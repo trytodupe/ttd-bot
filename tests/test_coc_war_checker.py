@@ -34,6 +34,7 @@ def _load_submodule(name: str):
 
 
 _models = _load_submodule("models")
+_scheduler_logic = _load_submodule("scheduler_logic")
 _storage = _load_submodule("storage")
 _client = _load_submodule("client")
 _formatter = _load_submodule("formatter")
@@ -56,6 +57,8 @@ BindingNotFoundError = _storage.BindingNotFoundError
 BindingPermissionError = _storage.BindingPermissionError
 BindingStore = _storage.BindingStore
 PollStateStore = _storage.PollStateStore
+TZ_UTC8 = _scheduler_logic.TZ_UTC8
+compute_next_poll_time = _scheduler_logic.compute_next_poll_time
 
 
 def _sample_cw_payload(*, state: str = "inWar", all_attacked: bool = False) -> dict:
@@ -492,3 +495,190 @@ def test_user_reminder_message(tmp_path: Path):
         )
         is None
     )
+
+
+def test_utc8_minute_formatting_without_tz_label(tmp_path: Path):
+    now = datetime(2026, 12, 4, 5, 17, 0, tzinfo=timezone.utc)  # 13:17 UTC+8
+    b_store = BindingStore(tmp_path / "bindings.json")
+    b_store.bind("#GPVYUQUR8", 2591482572, player_name="The Shock & Awe")
+    bindings = b_store.all_bindings()
+
+    in_war = WarInfo(
+        kind="cwl",
+        war_key="cwl:#W1",
+        state="inWar",
+        clan_tag="#2LL0PRJGU",
+        clan_name="CN & WORLD",
+        opponent_tag="#OPP",
+        opponent_name="Srbija",
+        team_size=1,
+        attacks_per_member=1,
+        clan_stars=0,
+        opponent_stars=0,
+        clan_attacks=0,
+        start_time=datetime(2026, 12, 3, 8, 28, 0, tzinfo=timezone.utc),
+        end_time=datetime(2026, 12, 4, 8, 28, 0, tzinfo=timezone.utc),  # 12-04 16:28 UTC+8
+        members=(WarMember("#GPVYUQUR8", "The Shock & Awe", 1, 0, 1),),
+        round_number=2,
+        war_tag="#W1",
+    )
+    next_prep = WarInfo(
+        kind="cwl",
+        war_key="cwl:#W2",
+        state="preparation",
+        clan_tag="#2LL0PRJGU",
+        clan_name="CN & WORLD",
+        opponent_tag="#OPP2",
+        opponent_name="C.O.C RIDER",
+        team_size=15,
+        attacks_per_member=1,
+        clan_stars=0,
+        opponent_stars=0,
+        clan_attacks=0,
+        start_time=datetime(2026, 12, 4, 8, 29, 0, tzinfo=timezone.utc),  # 12-04 16:29 UTC+8
+        end_time=datetime(2026, 12, 5, 8, 29, 0, tzinfo=timezone.utc),
+        members=(),
+        round_number=3,
+        war_tag="#W2",
+    )
+    report = WarReport(clan_tag="#2LL0PRJGU", active_war=in_war, next_preparation=next_prep)
+    plain = format_war_message(report, bindings, mention_unattacked=False, now=now).extract_plain_text()
+    assert "状态：战斗中 | 剩余：3h 11m（12-04 16:28 截止）" in plain
+    assert "状态：备战中 | 3h 12m后开战（12-04 16:29） | 规模：15v15" in plain
+    assert "UTC+8" not in plain
+
+    rem_msg = format_user_reminder_message(report, bindings, target_qq=2591482572, now=now)
+    assert rem_msg is not None
+    rem_plain = rem_msg.extract_plain_text()
+    assert "剩余 3h 11m（12-04 16:28 截止）" in rem_plain
+    assert "UTC+8" not in rem_plain
+
+
+def test_dynamic_aligned_scheduler_and_persistence(tmp_path: Path):
+    state_path = tmp_path / "poll_state.json"
+    state_store = PollStateStore(state_path)
+
+    # 1. Cold start with no anchor -> fallback to 0,6,12,18 + 5m (UTC+8)
+    anchor, windows = state_store.get_schedule_state()
+    assert anchor is None and windows == []
+    now_cold = datetime(2026, 12, 4, 15, 20, 0, tzinfo=TZ_UTC8)
+    nxt = compute_next_poll_time(now_cold, anchor_time=anchor, known_windows=windows)
+    assert nxt.astimezone(TZ_UTC8) == datetime(2026, 12, 4, 18, 5, 0, tzinfo=TZ_UTC8)
+
+    # 2. CWL overlap: Round 2 inWar (ends 16:28) + Round 3 preparation (starts 16:29)
+    r2_start = datetime(2026, 12, 3, 16, 28, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+    r2_end = datetime(2026, 12, 4, 16, 28, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+    r3_start = datetime(2026, 12, 4, 16, 29, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+    r3_end = datetime(2026, 12, 5, 16, 29, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+
+    r2 = WarInfo(
+        kind="cwl", war_key="cwl:#R2", state="inWar",
+        clan_tag="#2LL0PRJGU", clan_name="CN", opponent_tag="#O2", opponent_name="O2",
+        team_size=15, attacks_per_member=1, clan_stars=0, opponent_stars=0, clan_attacks=0,
+        start_time=r2_start, end_time=r2_end, members=(), round_number=2, war_tag="#R2",
+    )
+    r3 = WarInfo(
+        kind="cwl", war_key="cwl:#R3", state="preparation",
+        clan_tag="#2LL0PRJGU", clan_name="CN", opponent_tag="#O3", opponent_name="O3",
+        team_size=15, attacks_per_member=1, clan_stars=0, opponent_stars=0, clan_attacks=0,
+        start_time=r3_start, end_time=r3_end, members=(), round_number=3, war_tag="#R3",
+    )
+    state_store.update_schedule_from_report(
+        WarReport(clan_tag="#2LL0PRJGU", active_war=r2, next_preparation=r3),
+        now=now_cold,
+    )
+
+    # Simulate restart by instantiating a fresh PollStateStore from disk
+    reloaded = PollStateStore(state_path)
+    anchor, windows = reloaded.get_schedule_state()
+    assert anchor == r3_start
+
+    # At 15:20 -> hits Round 2 +23h (15:28 + 60s = 15:29)
+    nxt1 = compute_next_poll_time(now_cold, anchor_time=anchor, known_windows=windows)
+    assert nxt1.astimezone(TZ_UTC8) == datetime(2026, 12, 4, 15, 29, 0, tzinfo=TZ_UTC8)
+
+    # At 15:29 -> hits Round 3 +0h (16:29 + 60s = 16:30)
+    nxt2 = compute_next_poll_time(nxt1, anchor_time=anchor, known_windows=windows)
+    assert nxt2.astimezone(TZ_UTC8) == datetime(2026, 12, 4, 16, 30, 0, tzinfo=TZ_UTC8)
+
+    # Round 3 schedule sequence: +6h (22:30), skip 04:30 (quiet, 10:30-08:00 <= 3h), +18h (10:30), +23h (15:30)
+    nxt3 = compute_next_poll_time(nxt2, anchor_time=anchor, known_windows=windows)
+    assert nxt3.astimezone(TZ_UTC8) == datetime(2026, 12, 4, 22, 30, 0, tzinfo=TZ_UTC8)
+    nxt4 = compute_next_poll_time(nxt3, anchor_time=anchor, known_windows=windows)
+    assert nxt4.astimezone(TZ_UTC8) == datetime(2026, 12, 5, 10, 30, 0, tzinfo=TZ_UTC8)
+    nxt5 = compute_next_poll_time(nxt4, anchor_time=anchor, known_windows=windows)
+    assert nxt5.astimezone(TZ_UTC8) == datetime(2026, 12, 5, 15, 30, 0, tzinfo=TZ_UTC8)
+
+    # 3. After Round 3 ends with no next war (notInWar): keep anchor 16:29 and advance every 6h
+    after_end = datetime(2026, 12, 5, 16, 35, 0, tzinfo=TZ_UTC8)
+    reloaded.update_schedule_from_report(
+        WarReport(clan_tag="#2LL0PRJGU", active_war=None),
+        now=after_end,
+    )
+    anchor2, windows2 = reloaded.get_schedule_state()
+    assert anchor2 == r3_start
+    assert windows2 == []
+    nxt_idle = compute_next_poll_time(after_end, anchor_time=anchor2, known_windows=windows2)
+    assert nxt_idle.astimezone(TZ_UTC8) == datetime(2026, 12, 5, 22, 30, 0, tzinfo=TZ_UTC8)
+
+
+def test_poll_mentions_only_after_12h(tmp_path: Path):
+    start = datetime(2026, 12, 4, 8, 30, 0, tzinfo=timezone.utc)
+    end = start + timedelta(hours=24)
+    state_store = PollStateStore(tmp_path / "poll_state.json")
+    b_store = BindingStore(tmp_path / "bindings.json")
+    b_store.bind("#G2PVLC09G", 123456, player_name="trytodupe")
+    bindings = b_store.all_bindings()
+
+    war = WarInfo(
+        kind="cwl",
+        war_key="cwl:#MENTION_TEST",
+        state="inWar",
+        clan_tag="#2LL0PRJGU",
+        clan_name="CN & WORLD",
+        opponent_tag="#OPP",
+        opponent_name="Enemy",
+        team_size=1,
+        attacks_per_member=1,
+        clan_stars=0,
+        opponent_stars=0,
+        clan_attacks=0,
+        start_time=start,
+        end_time=end,
+        members=(WarMember("#G2PVLC09G", "trytodupe", 1, 0, 1),),
+        round_number=3,
+        war_tag="#MENTION_TEST",
+    )
+    report = WarReport(clan_tag="#2LL0PRJGU", active_war=war)
+
+    # +0h and +6h -> no @
+    for offset_h in (0, 6):
+        dec = decide_poll_notification(
+            report, state_store, bindings, now=start + timedelta(hours=offset_h, minutes=1)
+        )
+        assert dec.message is not None
+        assert [seg for seg in dec.message if seg.type == "at"] == []
+
+    # +12h, +18h, +23h -> @ unattacked
+    for offset_h in (12, 18, 23):
+        dec = decide_poll_notification(
+            report, state_store, bindings, now=start + timedelta(hours=offset_h, minutes=1)
+        )
+        assert dec.message is not None
+        at_segs = [seg for seg in dec.message if seg.type == "at"]
+        assert len(at_segs) == 1 and str(at_segs[0].data["qq"]) == "123456"
+
+
+def test_quiet_hours_0800_catchup_when_gap_exceeds_3h():
+    # War starts at 12:00 UTC+8 -> +6h=18:01, +12h=00:01 (quiet), +18h=06:01 (quiet), +23h=11:01.
+    # 11:01 - 08:00 = 3h01m > 3h -> should catch up at 08:00, then run at 11:01.
+    w_start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+    w_end = datetime(2026, 12, 5, 12, 0, 0, tzinfo=TZ_UTC8).astimezone(timezone.utc)
+    windows = [("cw:1", w_start, w_end)]
+
+    at_1801 = datetime(2026, 12, 4, 18, 1, 0, tzinfo=TZ_UTC8)
+    nxt_catchup = compute_next_poll_time(at_1801, anchor_time=w_start, known_windows=windows)
+    assert nxt_catchup.astimezone(TZ_UTC8) == datetime(2026, 12, 5, 8, 0, 0, tzinfo=TZ_UTC8)
+
+    nxt_final = compute_next_poll_time(nxt_catchup, anchor_time=w_start, known_windows=windows)
+    assert nxt_final.astimezone(TZ_UTC8) == datetime(2026, 12, 5, 11, 1, 0, tzinfo=TZ_UTC8)
