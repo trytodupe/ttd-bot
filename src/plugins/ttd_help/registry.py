@@ -93,6 +93,24 @@ FEATURE_DOCS: tuple[FeatureDoc, ...] = (
         visibility="background",
     ),
     FeatureDoc(
+        key="coc_war",
+        title="部落冲突部落战 / 联赛查询",
+        description="只读查询部落战与部落战联赛状态、剩余时间及未出刀成员，支持绑定 QQ 并定时提醒。",
+        providers=("coc_war_checker",),
+        commands=(
+            "ttd coc / ttd coc war",
+            "吐刀乐",
+            "ttd coc bind <#玩家标签> [@群友]",
+            "ttd coc unbind <#玩家标签>",
+            "ttd coc binds",
+        ),
+        notes=(
+            "仅限群 939830691；每 6 小时整点过 5 分（00:05/06:05/12:05/18:05）定时播报。",
+            "直接发送“吐刀乐”（无需 ttd 前缀）可立即查询并 @ 未出刀成员。",
+        ),
+        aliases=("coc", "吐刀乐"),
+    ),
+    FeatureDoc(
         key="easy_trigger",
         title="轻量触发器",
         description="不告诉你。",
