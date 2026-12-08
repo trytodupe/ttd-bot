@@ -23,12 +23,24 @@ def _format_local_minute(dt: datetime | None) -> str:
     return dt.astimezone(TZ_UTC8).strftime("%m-%d %H:%M")
 
 
+_CN_DAYS = {
+    1: "一",
+    2: "二",
+    3: "三",
+    4: "四",
+    5: "五",
+    6: "六",
+    7: "七",
+}
+
+
 def _war_label(war: WarInfo) -> str:
     if war.kind == "cwl":
         if war.round_number is not None:
-            return f"CWL 第{war.round_number}轮"
-        return "CWL"
-    return "部落战"
+            day_str = _CN_DAYS.get(war.round_number, str(war.round_number))
+            return f"部落冲突: 联赛 第{day_str}天"
+        return "部落冲突: 联赛"
+    return "部落冲突: 部落战"
 
 
 def _format_in_war_section(
@@ -45,7 +57,7 @@ def _format_in_war_section(
         f"[{_war_label(war)}] vs {war.opponent_name} ({war.opponent_tag})",
         f"状态：战斗中 | 剩余：{rem_text}"
         + (f"（{_format_local_minute(war.end_time)} 截止）" if war.end_time else ""),
-        f"比分：{war.clan_stars} : {war.opponent_stars} | 已出刀：{war.clan_attacks}/{war.total_attacks}",
+        f"胜利之星：{war.clan_stars} : {war.opponent_stars} | 已出刀：{war.clan_attacks}/{war.total_attacks}",
     ]
 
     unattacked = war.unattacked_members
@@ -66,7 +78,7 @@ def _format_in_war_section(
         )
         bind_suffix = "" if binding is not None else " [未绑定QQ]"
         lines.append(
-            f"{idx}. #{member.map_position} {member.name} ({member.tag}){rem_suffix}{bind_suffix}"
+            f"{idx}. #{member.map_position} {member.name}{rem_suffix}{bind_suffix}"
         )
         if mention_unattacked and binding is not None and binding.qq_id not in seen_qqs:
             seen_qqs.add(binding.qq_id)
@@ -100,17 +112,17 @@ def format_war_message(
     now: datetime | None = None,
     include_active: bool = True,
     include_next_preparation: bool = True,
+    header_line: str = "",
 ) -> Message:
     current = now or datetime.now(timezone.utc)
+    prefix = Message(MessageSegment.text(f"{header_line}\n")) if header_line else Message()
 
     if report.active_war is None:
         if report.access_denied:
-            return Message(
-                MessageSegment.text(
-                    "无法查询普通部落战（部落未开启公开对战日志 Public War Log），且当前无进行中的联赛。"
-                )
+            return prefix + MessageSegment.text(
+                "无法查询普通部落战（部落未开启公开对战日志 Public War Log），且当前无进行中的联赛。"
             )
-        return Message(MessageSegment.text("当前未开战（无进行中的部落战或联赛）。"))
+        return prefix + MessageSegment.text("当前未开战（无进行中的部落战或联赛）。")
 
     parts: list[Message] = []
     if include_active:
@@ -130,9 +142,9 @@ def format_war_message(
         parts.append(_format_preparation_section(report.next_preparation, now=current))
 
     if not parts:
-        return Message(MessageSegment.text("当前未开战（无进行中的部落战或联赛）。"))
+        return prefix + MessageSegment.text("当前未开战（无进行中的部落战或联赛）。")
 
-    combined = Message()
+    combined = Message(prefix)
     for index, part in enumerate(parts):
         if index > 0:
             combined += MessageSegment.text("\n\n")
@@ -265,6 +277,6 @@ def format_user_reminder_message(
             if war.attacks_per_member > 1
             else ""
         )
-        lines.append(f"- #{member.map_position} {member.name} ({member.tag}){rem_suffix}")
+        lines.append(f"- #{member.map_position} {member.name}{rem_suffix}")
 
     return Message(MessageSegment.at(target_qq)) + MessageSegment.text("\n".join(lines))

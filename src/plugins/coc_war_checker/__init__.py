@@ -14,10 +14,11 @@ from nonebot import (
     require,
 )
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, Message
+from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
-from nonebot.rule import Rule, to_me
+from nonebot.rule import Rule, is_type, to_me
 
 from .client import CocApiClient, CocApiError, CocAuthError, CocMaintenanceError
 from .config import Config, UserReminderConfig
@@ -47,7 +48,7 @@ __plugin_meta__ = PluginMetadata(
     name="coc-war-checker",
     description="Read-only Clash of Clans Clan War / CWL status checker and attack reminder.",
     usage=(
-        "ttd coc / ttd coc war\n"
+        "ttd coc / ttd coc war / cocl\n"
         "吐刀乐\n"
         "ttd coc bind <#TAG> [@QQ]\n"
         "ttd coc unbind <#TAG>\n"
@@ -93,14 +94,19 @@ def _is_target_group(event: Event) -> bool:
 
 
 _GROUP_RULE = Rule(_is_target_group)
+_ANY_GROUP_RULE = is_type(GroupMessageEvent)
+
+coc_public_group = CommandGroup("coc", rule=_ANY_GROUP_RULE & to_me(), priority=10, block=True)
+coc_status_cmd = coc_public_group.command(tuple())
+coc_war_cmd = coc_public_group.command("war")
+
 coc_group = CommandGroup("coc", rule=_GROUP_RULE & to_me(), priority=10, block=True)
-coc_status_cmd = coc_group.command(tuple())
-coc_war_cmd = coc_group.command("war")
 coc_bind_cmd = coc_group.command("bind")
 coc_unbind_cmd = coc_group.command("unbind")
 coc_binds_cmd = coc_group.command("binds")
 coc_list_cmd = coc_group.command("list")
 
+cocl_cmd = on_fullmatch("cocl", ignorecase=True, rule=_ANY_GROUP_RULE, priority=10, block=True)
 tudaole_cmd = on_fullmatch("吐刀乐", rule=_GROUP_RULE, priority=10, block=True)
 
 
@@ -135,7 +141,11 @@ def _parse_bind_args(args: Message) -> tuple[str | None, int | None]:
     return tag_token, explicit_qq
 
 
-async def _handle_war_query(*, mention_unattacked: bool) -> Message | str:
+async def _handle_war_query(
+    *,
+    mention_unattacked: bool,
+    header_line: str = "",
+) -> Message | str:
     try:
         report = await api_client.fetch_war_report()
     except CocApiError as exc:
@@ -152,6 +162,7 @@ async def _handle_war_query(*, mention_unattacked: bool) -> Message | str:
         report,
         bindings,
         mention_unattacked=mention_unattacked,
+        header_line=header_line,
     )
 
 
@@ -172,10 +183,20 @@ async def _react_ack(bot: Bot, message_id: int) -> None:
 
 @coc_status_cmd.handle()
 @coc_war_cmd.handle()
-async def handle_coc_status(bot: Bot, event: GroupMessageEvent) -> None:
+@cocl_cmd.handle()
+async def handle_coc_status(bot: Bot, event: GroupMessageEvent, matcher: Matcher) -> None:
     await _react_ack(bot, event.message_id)
-    reply = await _handle_war_query(mention_unattacked=False)
-    await coc_status_cmd.finish(reply)
+    header_line = ""
+    if event.group_id != plugin_config.coc_war_group_id:
+        header_line = (
+            f"欢迎加入国际服部落{api_client.clan_tag} "
+            f"群号{plugin_config.coc_war_group_id}"
+        )
+    reply = await _handle_war_query(
+        mention_unattacked=False,
+        header_line=header_line,
+    )
+    await matcher.finish(reply)
 
 
 @tudaole_cmd.handle()

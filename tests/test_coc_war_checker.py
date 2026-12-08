@@ -378,6 +378,11 @@ def test_poll_notification_rules_and_mentions(tmp_path: Path):
     in_war_report = WarReport(clan_tag="#2LL0PRJGU", active_war=in_war_unattacked)
     msg_no_at = format_war_message(in_war_report, bindings, mention_unattacked=False, now=now)
     assert [seg for seg in msg_no_at if seg.type == "at"] == []
+    msg_no_at_plain = msg_no_at.extract_plain_text()
+    assert "#1 trytodupe" in msg_no_at_plain
+    assert "#2 trytodupe_alt" in msg_no_at_plain
+    assert "#G2PVLC09G" not in msg_no_at_plain
+    assert "#G2PVLC092" not in msg_no_at_plain
 
     di1 = decide_poll_notification(in_war_report, state_store, bindings, now=now)
     assert di1.message is not None
@@ -459,7 +464,10 @@ def test_user_reminder_message(tmp_path: Path):
     at_segs = [seg for seg in msg if seg.type == "at"]
     assert len(at_segs) == 1 and str(at_segs[0].data["qq"]) == "2591482572"
     plain = msg.extract_plain_text()
-    assert "The Vogues" in plain
+    assert "- #2 The Vogues" in plain
+    assert "#G08PGQUYL" not in plain
+    assert "#GPVYUQUR8" not in plain
+    assert "#GL9G8RY00" not in plain
     assert "The Shock & Awe" not in plain
     assert "OtherUser" not in plain
 
@@ -543,7 +551,14 @@ def test_utc8_minute_formatting_without_tz_label(tmp_path: Path):
     )
     report = WarReport(clan_tag="#2LL0PRJGU", active_war=in_war, next_preparation=next_prep)
     plain = format_war_message(report, bindings, mention_unattacked=False, now=now).extract_plain_text()
+    assert "[部落冲突: 联赛 第二天]" in plain
+    assert "[部落冲突: 联赛 第三天 备战]" in plain
     assert "状态：战斗中 | 剩余：3h 11m（12-04 16:28 截止）" in plain
+    ext_plain = format_war_message(
+        report, bindings, mention_unattacked=False, now=now,
+        header_line="欢迎加入国际服部落#2LL0PRJGU 群号939830691",
+    ).extract_plain_text()
+    assert ext_plain.startswith("欢迎加入国际服部落#2LL0PRJGU 群号939830691\n[部落冲突: 联赛 第二天]")
     assert "状态：备战中 | 3h 12m后开战（12-04 16:29） | 规模：15v15" in plain
     assert "UTC+8" not in plain
 
