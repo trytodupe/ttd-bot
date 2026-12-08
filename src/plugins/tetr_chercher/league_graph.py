@@ -5,28 +5,34 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.dates import AutoDateLocator, DateFormatter
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
+from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from .query_errors import TetrQueryError
 
 _DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
 _LINE_COLOR = "#A5383B"
-_VS_LINE_COLORS = ("#C23B3B", "#2F4554")
+_VS_LINE_COLORS = ("#C23B3B", "#2B6CB0")
+_DECAY_OVERLAY_COLOR = "#E05A5A"
+_DECAY_OVERLAY_ALPHA = 0.14
+_RD_HIDE_THRESHOLD = 100.0
+_RD_GRACE_PERIOD = timedelta(days=7)
 _AXIS_COLOR = "#555555"
 _BORDER_COLOR = "#CCCCCC"
 _GRID_COLOR = "#E2E2E2"
 _TITLE_COLOR = "#222222"
 _SUBTITLE_COLOR = "#888888"
-_RECENT_DAYS = 30
+_RECENT_DAYS = 10
+_RD_RECENT_DAYS = 15
 _TETH_USAGE_HINT = (
-    "格式：teth [用户名/@用户] 或 teth [用户名/@用户] vs <用户名/@用户>"
+    "格式：teth [rd] [用户名/@用户] 或 teth [rd] [用户名/@用户] vs <用户名/@用户>"
 )
 
 _BUNDLED_FONT_PATH = (
@@ -61,6 +67,31 @@ class TethTarget:
 class TethQuery:
     primary: TethTarget
     opponent: TethTarget | None = None
+    metric: Literal["tr", "rd"] = "tr"
+
+
+@dataclass(frozen=True)
+class RdMatchSample:
+    timestamp: datetime
+    rd_before: float | None
+    rd_after: float | None
+
+
+@dataclass(frozen=True)
+class RdHistoryData:
+    username: str
+    current_rd: float | None
+    decaying: bool
+    gamesplayed: int
+    matches: tuple[RdMatchSample, ...]
+
+
+@dataclass(frozen=True)
+class RdTimeline:
+    points: tuple[tuple[datetime, float], ...]
+    decay_spans: tuple[tuple[datetime, datetime], ...]
+    match_count: int
+    current_rd: float | None
 
 
 def _tokenize_teth_args(raw_args: Any) -> list[tuple[str, str]]:
@@ -96,8 +127,13 @@ def _token_to_target(token: tuple[str, str]) -> TethTarget:
 
 def parse_teth_args(raw_args: Any) -> TethQuery:
     tokens = _tokenize_teth_args(raw_args)
+    metric: Literal["tr", "rd"] = "tr"
+    if tokens and tokens[0][0] == "text" and tokens[0][1].lower() == "rd":
+        metric = "rd"
+        tokens = tokens[1:]
+
     if not tokens:
-        return TethQuery(primary=TethTarget())
+        return TethQuery(primary=TethTarget(), metric=metric)
 
     vs_indices = [
         idx
@@ -107,7 +143,7 @@ def parse_teth_args(raw_args: Any) -> TethQuery:
     if not vs_indices:
         if len(tokens) != 1:
             raise TetrQueryError("invalid_request", _TETH_USAGE_HINT)
-        return TethQuery(primary=_token_to_target(tokens[0]))
+        return TethQuery(primary=_token_to_target(tokens[0]), metric=metric)
 
     if len(vs_indices) > 1:
         raise TetrQueryError("invalid_request", _TETH_USAGE_HINT)
@@ -120,7 +156,7 @@ def parse_teth_args(raw_args: Any) -> TethQuery:
 
     primary = _token_to_target(left[0]) if left else TethTarget()
     opponent = _token_to_target(right[0])
-    return TethQuery(primary=primary, opponent=opponent)
+    return TethQuery(primary=primary, opponent=opponent, metric=metric)
 
 
 def _optional_float(value: Any) -> float | None:
@@ -270,6 +306,7 @@ def _apply_reference_axes_style(
     font_path: Path,
     panel_title: str,
     summary_text: str,
+    y_label: str = "TR",
 ) -> None:
     ax.set_facecolor("#FFFFFF")
     ax.grid(True, which="major", color=_GRID_COLOR, linewidth=0.9, linestyle="-")
@@ -319,7 +356,7 @@ def _apply_reference_axes_style(
     ax.text(
         -0.02,
         1.02,
-        "TR",
+        y_label,
         transform=ax.transAxes,
         ha="right",
         va="bottom",
@@ -338,15 +375,47 @@ def _apply_reference_axes_style(
     )
 
 
+def _compute_flow_decay_spans(
+    points: Sequence[LeagueFlowPoint],
+    *,
+    now: datetime,
+) -> list[tuple[datetime, datetime]]:
+    if not points:
+        return []
+    spans: list[tuple[datetime, datetime]] = []
+    for prev, curr in zip(points, points[1:]):
+        decay_start = prev.timestamp + _RD_GRACE_PERIOD
+        if curr.timestamp > decay_start:
+            spans.append((decay_start, curr.timestamp))
+    last_decay_start = points[-1].timestamp + _RD_GRACE_PERIOD
+    if now > last_decay_start:
+        spans.append((last_decay_start, now))
+    return spans
+
+
+def _clip_spans_to_range(
+    spans: Sequence[tuple[datetime, datetime]],
+    start: datetime,
+    end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    return [
+        (max(s, start), min(e, end))
+        for s, e in spans
+        if e > start and s < end and min(e, end) > max(s, start)
+    ]
+
+
 def _plot_tr_panel(
     ax: Any,
     series: Sequence[tuple[str, Sequence[LeagueFlowPoint], str]],
     *,
+    decay_spans_per_player: Sequence[Sequence[tuple[datetime, datetime]]],
+    single_player: bool,
     font_path: Path,
     panel_title: str,
     empty_message: str,
     is_recent: bool,
-) -> None:
+) -> bool:
     _apply_reference_axes_style(
         ax,
         font_path=font_path,
@@ -355,7 +424,11 @@ def _plot_tr_panel(
     )
 
     tick_font = _make_font(font_path, 10.5)
-    non_empty = [(name, pts, color) for name, pts, color in series if pts]
+    non_empty = [
+        (idx, name, pts, color)
+        for idx, (name, pts, color) in enumerate(series)
+        if pts
+    ]
 
     if not non_empty:
         ax.set_xticks([])
@@ -370,12 +443,12 @@ def _plot_tr_panel(
             color=_SUBTITLE_COLOR,
             fontproperties=_make_font(font_path, 13),
         )
-        return
+        return False
 
     all_xs: list[datetime] = []
     all_ys: list[float] = []
 
-    for idx, (_name, pts, color) in enumerate(non_empty):
+    for idx, _name, pts, color in non_empty:
         xs = [point.timestamp for point in pts]
         ys = [point.tr for point in pts]
         all_xs.extend(xs)
@@ -407,10 +480,28 @@ def _plot_tr_panel(
     x_max = max(all_xs)
     span = x_max - x_min
     if span <= timedelta(0):
-        ax.set_xlim(x_min - timedelta(hours=12), x_max + timedelta(hours=12))
+        x_lo = x_min - timedelta(hours=12)
+        x_hi = x_max + timedelta(hours=12)
     else:
         pad_x = max(span * 0.04, timedelta(minutes=30))
-        ax.set_xlim(x_min - pad_x, x_max + pad_x)
+        x_lo = x_min - pad_x
+        x_hi = x_max + pad_x
+    ax.set_xlim(x_lo, x_hi)
+
+    drew_decay = False
+    for idx, _name, _pts, color in non_empty:
+        span_color = _DECAY_OVERLAY_COLOR if single_player else color
+        visible_spans = _clip_spans_to_range(decay_spans_per_player[idx], x_lo, x_hi)
+        for s_start, s_end in visible_spans:
+            ax.axvspan(
+                s_start,
+                s_end,
+                color=span_color,
+                alpha=_DECAY_OVERLAY_ALPHA,
+                linewidth=0,
+                zorder=1,
+            )
+            drew_decay = True
 
     y_min = min(all_ys)
     y_max = max(all_ys)
@@ -440,6 +531,8 @@ def _plot_tr_panel(
         label.set_rotation(15)
         label.set_color(_AXIS_COLOR)
 
+    return drew_decay
+
 
 def render_league_tr_chart(
     flows: LeagueFlowData | Sequence[LeagueFlowData],
@@ -448,7 +541,7 @@ def render_league_tr_chart(
     recent_days: int = _RECENT_DAYS,
     font_path: Path | None = None,
 ) -> bytes:
-    """Render a two-panel TR line chart (recent 30d + full S2) for one or more players."""
+    """Render a two-panel TR line chart (recent + full S2) for one or more players."""
     flow_list: list[LeagueFlowData] = (
         [flows] if isinstance(flows, LeagueFlowData) else list(flows)
     )
@@ -456,16 +549,22 @@ def render_league_tr_chart(
         raise ValueError("At least one LeagueFlowData is required")
 
     resolved_font = _resolve_font_path(font_path)
-    palette = (_LINE_COLOR,) if len(flow_list) == 1 else _VS_LINE_COLORS
+    ref_now = _normalize_now(now)
+    single_player = len(flow_list) == 1
+    palette = (_LINE_COLOR,) if single_player else _VS_LINE_COLORS
     colors = [palette[idx % len(palette)] for idx in range(len(flow_list))]
 
     recent_series = [
-        (flow.username, filter_recent_points(flow.points, days=recent_days, now=now), color)
+        (flow.username, filter_recent_points(flow.points, days=recent_days, now=ref_now), color)
         for flow, color in zip(flow_list, colors)
     ]
     season_series = [
         (flow.username, flow.points, color)
         for flow, color in zip(flow_list, colors)
+    ]
+    decay_spans_per_player = [
+        _compute_flow_decay_spans(flow.points, now=ref_now)
+        for flow in flow_list
     ]
 
     # Pure OO Figure + FigureCanvasAgg avoids mutating global pyplot state.
@@ -499,13 +598,42 @@ def render_league_tr_chart(
         fontproperties=_make_font(resolved_font, 11.5),
     )
 
-    # Top-right player legend(s) matching the reference chart.
-    if len(flow_list) == 1:
-        legend_ys = [0.942]
-    else:
-        legend_ys = [0.954 - idx * 0.032 for idx in range(len(flow_list))]
+    ax_recent = fig.add_subplot(2, 1, 1)
+    ax_season = fig.add_subplot(2, 1, 2)
 
-    for flow, color, y_pos in zip(flow_list, colors, legend_ys):
+    drew_decay_recent = _plot_tr_panel(
+        ax_recent,
+        recent_series,
+        decay_spans_per_player=decay_spans_per_player,
+        single_player=single_player,
+        font_path=resolved_font,
+        panel_title=f"近 {recent_days} 天",
+        empty_message=f"近 {recent_days} 天暂无排位赛记录",
+        is_recent=True,
+    )
+    drew_decay_season = _plot_tr_panel(
+        ax_season,
+        season_series,
+        decay_spans_per_player=decay_spans_per_player,
+        single_player=single_player,
+        font_path=resolved_font,
+        panel_title="S2 赛季整体",
+        empty_message="S2 赛季暂无排位赛记录",
+        is_recent=False,
+    )
+    has_any_decay = drew_decay_recent or drew_decay_season
+
+    # Top-right player legend(s) + decay overlay swatch when applicable.
+    legend_rows = len(flow_list) + (1 if has_any_decay else 0)
+    if legend_rows == 1:
+        legend_ys = [0.942]
+    elif legend_rows == 2:
+        legend_ys = [0.954, 0.922]
+    else:
+        legend_ys = [0.962 - idx * 0.03 for idx in range(legend_rows)]
+
+    for idx, (flow, color) in enumerate(zip(flow_list, colors)):
+        y_pos = legend_ys[idx]
         fig.text(
             0.895,
             y_pos,
@@ -517,25 +645,44 @@ def render_league_tr_chart(
         )
         fig.add_artist(_build_legend_line(fig, x0=0.905, x1=0.955, y=y_pos, color=color))
 
-    ax_recent = fig.add_subplot(2, 1, 1)
-    ax_season = fig.add_subplot(2, 1, 2)
-
-    _plot_tr_panel(
-        ax_recent,
-        recent_series,
-        font_path=resolved_font,
-        panel_title=f"近 {recent_days} 天",
-        empty_message=f"近 {recent_days} 天暂无排位赛记录",
-        is_recent=True,
-    )
-    _plot_tr_panel(
-        ax_season,
-        season_series,
-        font_path=resolved_font,
-        panel_title="S2 赛季整体",
-        empty_message="S2 赛季暂无排位赛记录",
-        is_recent=False,
-    )
+    if has_any_decay:
+        y_decay = legend_ys[len(flow_list)]
+        fig.text(
+            0.895,
+            y_decay,
+            "RD 衰减区间",
+            ha="right",
+            va="center",
+            color=_SUBTITLE_COLOR,
+            fontproperties=_make_font(resolved_font, 11),
+        )
+        if single_player:
+            fig.add_artist(
+                Rectangle(
+                    (0.905, y_decay - 0.008),
+                    0.05,
+                    0.016,
+                    transform=fig.transFigure,
+                    facecolor=_DECAY_OVERLAY_COLOR,
+                    alpha=0.28,
+                    edgecolor=_DECAY_OVERLAY_COLOR,
+                    linewidth=0.6,
+                )
+            )
+        else:
+            for idx, color in enumerate(colors[:2]):
+                fig.add_artist(
+                    Rectangle(
+                        (0.905 + idx * 0.026, y_decay - 0.008),
+                        0.024,
+                        0.016,
+                        transform=fig.transFigure,
+                        facecolor=color,
+                        alpha=0.26,
+                        edgecolor=color,
+                        linewidth=0.6,
+                    )
+                )
 
     buffer = BytesIO()
     canvas.print_png(buffer)
@@ -559,3 +706,407 @@ def _build_legend_line(
         color=color,
         linewidth=2.2,
     )
+
+
+def _clip_rd_points_to_window(
+    points: Sequence[tuple[datetime, float]],
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, float]]:
+    if not points:
+        return []
+
+    clipped: list[tuple[datetime, float]] = []
+    for idx, (ts, rd) in enumerate(points):
+        if ts < window_start:
+            continue
+        if not clipped and idx > 0:
+            prev_ts, prev_rd = points[idx - 1]
+            if prev_ts < window_start < ts:
+                total_sec = (ts - prev_ts).total_seconds()
+                if total_sec > 0:
+                    ratio = (window_start - prev_ts).total_seconds() / total_sec
+                    interp_rd = prev_rd + (rd - prev_rd) * ratio
+                    clipped.append((window_start, interp_rd))
+        if ts <= window_end:
+            clipped.append((ts, rd))
+        else:
+            if idx > 0:
+                prev_ts, prev_rd = points[idx - 1]
+                if prev_ts < window_end < ts:
+                    total_sec = (ts - prev_ts).total_seconds()
+                    if total_sec > 0:
+                        ratio = (window_end - prev_ts).total_seconds() / total_sec
+                        interp_rd = prev_rd + (rd - prev_rd) * ratio
+                        clipped.append((window_end, interp_rd))
+            break
+    return clipped
+
+
+def _merge_time_spans(
+    spans: Sequence[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    valid = sorted((s, e) for s, e in spans if e > s)
+    if not valid:
+        return []
+    merged: list[tuple[datetime, datetime]] = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def build_rd_timeline(
+    history: RdHistoryData,
+    *,
+    days: int = _RD_RECENT_DAYS,
+    now: datetime | None = None,
+) -> RdTimeline:
+    """Reconstruct continuous RD curve and decay intervals over the recent window."""
+    window_end = _normalize_now(now)
+    window_start = window_end - timedelta(days=days)
+
+    ordered = sorted(
+        (
+            m
+            for m in history.matches
+            if m.rd_before is not None or m.rd_after is not None
+        ),
+        key=lambda item: item.timestamp,
+    )
+    match_count = sum(
+        1 for m in ordered if window_start <= m.timestamp <= window_end
+    )
+
+    raw_points: list[tuple[datetime, float]] = []
+    raw_decay_spans: list[tuple[datetime, datetime]] = []
+
+    prev_ts: datetime | None = None
+    prev_rd_after: float | None = None
+
+    for match in ordered:
+        rb = match.rd_before if match.rd_before is not None else match.rd_after
+        ra = match.rd_after if match.rd_after is not None else match.rd_before
+        if rb is None or ra is None:
+            continue
+
+        if prev_ts is not None and prev_rd_after is not None:
+            gap = match.timestamp - prev_ts
+            decay_start = prev_ts + _RD_GRACE_PERIOD
+            if gap > _RD_GRACE_PERIOD and rb > prev_rd_after + 0.05:
+                # 7-day flat grace period followed by linear decay up to next match.
+                raw_points.append((decay_start, prev_rd_after))
+                raw_decay_spans.append((decay_start, match.timestamp))
+
+        raw_points.append((match.timestamp, rb))
+        if abs(ra - rb) > 1e-6:
+            raw_points.append((match.timestamp, ra))
+
+        prev_ts = match.timestamp
+        prev_rd_after = ra
+
+    if prev_ts is not None and prev_rd_after is not None:
+        if prev_ts < window_end:
+            end_rd = (
+                history.current_rd
+                if history.current_rd is not None
+                else prev_rd_after
+            )
+            decay_start = prev_ts + _RD_GRACE_PERIOD
+            if window_end > decay_start and (
+                history.decaying or end_rd > prev_rd_after + 0.05
+            ):
+                raw_points.append((decay_start, prev_rd_after))
+                raw_decay_spans.append((decay_start, window_end))
+            raw_points.append((window_end, end_rd))
+    elif history.current_rd is not None:
+        raw_points.append((window_end, history.current_rd))
+
+    clipped_points = _clip_rd_points_to_window(raw_points, window_start, window_end)
+    clipped_spans = _merge_time_spans(
+        [
+            (max(s, window_start), min(e, window_end))
+            for s, e in raw_decay_spans
+            if e > window_start and s < window_end
+        ]
+    )
+
+    current_rd = (
+        history.current_rd
+        if history.current_rd is not None
+        else (clipped_points[-1][1] if clipped_points else None)
+    )
+    return RdTimeline(
+        points=tuple(clipped_points),
+        decay_spans=tuple(clipped_spans),
+        match_count=match_count,
+        current_rd=current_rd,
+    )
+
+
+def _format_rd_summary(
+    series: Sequence[tuple[str, RdTimeline, str]],
+) -> str:
+    if len(series) == 1:
+        _name, timeline, _color = series[0]
+        if not timeline.points:
+            return "暂无数据"
+        rds = [rd for _ts, rd in timeline.points]
+        curr = timeline.current_rd if timeline.current_rd is not None else rds[-1]
+        return (
+            f"{timeline.match_count} 场  |  当前 ±{curr:.2f}  |  "
+            f"最低 ±{min(rds):.2f}  |  最高 ±{max(rds):.2f}"
+        )
+
+    parts: list[str] = []
+    for name, timeline, _color in series:
+        if not timeline.points or timeline.current_rd is None:
+            parts.append(f"{name}: 无数据")
+        else:
+            parts.append(
+                f"{name}: ±{timeline.current_rd:.2f} ({timeline.match_count}场)"
+            )
+    return "  vs  ".join(parts)
+
+
+def render_league_rd_chart(
+    histories: RdHistoryData | Sequence[RdHistoryData],
+    *,
+    now: datetime | None = None,
+    recent_days: int = _RD_RECENT_DAYS,
+    font_path: Path | None = None,
+) -> bytes:
+    """Render a recent RD line chart with translucent red decay overlays as PNG bytes."""
+    history_list: list[RdHistoryData] = (
+        [histories] if isinstance(histories, RdHistoryData) else list(histories)
+    )
+    if not history_list:
+        raise ValueError("At least one RdHistoryData is required")
+
+    resolved_font = _resolve_font_path(font_path)
+    palette = (_LINE_COLOR,) if len(history_list) == 1 else _VS_LINE_COLORS
+    colors = [palette[idx % len(palette)] for idx in range(len(history_list))]
+
+    ref_now = _normalize_now(now)
+    window_start = ref_now - timedelta(days=recent_days)
+
+    series = [
+        (
+            history.username,
+            build_rd_timeline(history, days=recent_days, now=ref_now),
+            color,
+        )
+        for history, color in zip(history_list, colors)
+    ]
+
+    fig = Figure(figsize=(11.0, 6.0), dpi=150, facecolor="#FFFFFF")
+    canvas = FigureCanvasAgg(fig)
+    fig.subplots_adjust(left=0.11, right=0.93, top=0.77, bottom=0.18)
+
+    fig.text(
+        0.5,
+        0.945,
+        "RD 历史曲线",
+        ha="center",
+        va="top",
+        color=_TITLE_COLOR,
+        fontproperties=_make_font(resolved_font, 21, bold=True),
+    )
+    fig.text(
+        0.5,
+        0.875,
+        "数据由 TETR.IO 提供",
+        ha="center",
+        va="top",
+        color=_SUBTITLE_COLOR,
+        fontproperties=_make_font(resolved_font, 11.5),
+    )
+
+    has_any_decay = any(timeline.decay_spans for _name, timeline, _color in series)
+
+    # Top-right player legend(s) + decay overlay swatch when applicable.
+    legend_rows = len(history_list) + (1 if has_any_decay else 0)
+    if legend_rows == 1:
+        legend_ys = [0.915]
+    elif legend_rows == 2:
+        legend_ys = [0.935, 0.885]
+    else:
+        legend_ys = [0.945 - idx * 0.045 for idx in range(legend_rows)]
+
+    for idx, (history, color) in enumerate(zip(history_list, colors)):
+        y_pos = legend_ys[idx]
+        fig.text(
+            0.895,
+            y_pos,
+            history.username,
+            ha="right",
+            va="center",
+            color=_AXIS_COLOR,
+            fontproperties=_make_font(resolved_font, 12.5),
+        )
+        fig.add_artist(_build_legend_line(fig, x0=0.905, x1=0.955, y=y_pos, color=color))
+
+    if has_any_decay:
+        y_decay = legend_ys[len(history_list)]
+        fig.text(
+            0.895,
+            y_decay,
+            "RD 衰减区间",
+            ha="right",
+            va="center",
+            color=_SUBTITLE_COLOR,
+            fontproperties=_make_font(resolved_font, 11),
+        )
+        if len(history_list) == 1:
+            fig.add_artist(
+                Rectangle(
+                    (0.905, y_decay - 0.012),
+                    0.05,
+                    0.024,
+                    transform=fig.transFigure,
+                    facecolor=_DECAY_OVERLAY_COLOR,
+                    alpha=0.28,
+                    edgecolor=_DECAY_OVERLAY_COLOR,
+                    linewidth=0.6,
+                )
+            )
+        else:
+            for idx, color in enumerate(colors[:2]):
+                fig.add_artist(
+                    Rectangle(
+                        (0.905 + idx * 0.026, y_decay - 0.012),
+                        0.024,
+                        0.024,
+                        transform=fig.transFigure,
+                        facecolor=color,
+                        alpha=0.26,
+                        edgecolor=color,
+                        linewidth=0.6,
+                    )
+                )
+
+    ax = fig.add_subplot(1, 1, 1)
+    _apply_reference_axes_style(
+        ax,
+        font_path=resolved_font,
+        panel_title=f"近 {recent_days} 天",
+        summary_text=_format_rd_summary(series),
+        y_label="RD",
+    )
+
+    non_empty = [(name, tl, color) for name, tl, color in series if tl.points]
+    tick_font = _make_font(resolved_font, 10.5)
+
+    if not non_empty:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.text(
+            0.5,
+            0.5,
+            f"近 {recent_days} 天暂无 RD 记录",
+            transform=ax.transAxes,
+            ha="center",
+            va="center",
+            color=_SUBTITLE_COLOR,
+            fontproperties=_make_font(resolved_font, 13),
+        )
+        buffer = BytesIO()
+        canvas.print_png(buffer)
+        return buffer.getvalue()
+
+    # Draw translucent decay spans behind the RD curves matching each player's color.
+    for _name, tl, color in non_empty:
+        span_color = _DECAY_OVERLAY_COLOR if len(history_list) == 1 else color
+        for span_start, span_end in tl.decay_spans:
+            ax.axvspan(
+                span_start,
+                span_end,
+                color=span_color,
+                alpha=_DECAY_OVERLAY_ALPHA,
+                linewidth=0,
+                zorder=1,
+            )
+
+    all_ys: list[float] = []
+    for idx, (_name, tl, color) in enumerate(non_empty):
+        xs = [ts for ts, _rd in tl.points]
+        ys = [rd for _ts, rd in tl.points]
+        all_ys.extend(ys)
+        zorder = 3 if idx == 0 else 2
+        if len(tl.points) == 1:
+            ax.plot(
+                xs,
+                ys,
+                color=color,
+                linewidth=2.0,
+                marker="o",
+                markersize=5.5,
+                zorder=zorder,
+            )
+        else:
+            ax.plot(
+                xs,
+                ys,
+                color=color,
+                linewidth=2.0,
+                solid_joinstyle="round",
+                solid_capstyle="round",
+                zorder=zorder,
+            )
+
+    pad_x = timedelta(hours=6)
+    ax.set_xlim(window_start - pad_x, ref_now + pad_x)
+
+    y_min = min(all_ys)
+    y_max = max(all_ys)
+    y_span = y_max - y_min
+    pad_y = 4.0 if y_span < 1.0 else max(y_span * 0.14, 2.0)
+    y_low = max(0.0, y_min - pad_y)
+    y_high = y_max + pad_y
+    ax.set_ylim(y_low, y_high)
+
+    # Show RD = 100 hidden-rank threshold when within visible range.
+    if y_low <= _RD_HIDE_THRESHOLD <= y_high:
+        ax.axhline(
+            _RD_HIDE_THRESHOLD,
+            color="#C86D6D",
+            linestyle="--",
+            linewidth=1.1,
+            alpha=0.75,
+            zorder=1.5,
+        )
+        ax.text(
+            0.008,
+            _RD_HIDE_THRESHOLD,
+            "RD 100 (隐藏段位)",
+            transform=ax.get_yaxis_transform(),
+            ha="left",
+            va="bottom",
+            color="#B55B5B",
+            fontproperties=_make_font(resolved_font, 9.5),
+        )
+
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"{value:.1f}"))
+
+    locator = AutoDateLocator(minticks=5, maxticks=8, tz=_DISPLAY_TZ)
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(DateFormatter("%m-%d", tz=_DISPLAY_TZ))
+
+    for label in ax.get_xticklabels():
+        label.set_fontproperties(tick_font)
+        label.set_rotation(40)
+        label.set_horizontalalignment("right")
+        label.set_color(_AXIS_COLOR)
+
+    for label in ax.get_yticklabels():
+        label.set_fontproperties(tick_font)
+        label.set_rotation(15)
+        label.set_color(_AXIS_COLOR)
+
+    buffer = BytesIO()
+    canvas.print_png(buffer)
+    return buffer.getvalue()

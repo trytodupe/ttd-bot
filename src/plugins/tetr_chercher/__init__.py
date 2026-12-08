@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import ssl
 import time
+from datetime import datetime, timedelta
 from itertools import product
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 import nonebot_plugin_localstore as store
@@ -29,12 +31,16 @@ from .config import Config
 from .history_storage import HistoryStorage
 from .league_graph import (
     LeagueFlowData,
+    RdHistoryData,
+    RdMatchSample,
     TethTarget,
     parse_league_flow,
     parse_teth_args,
+    render_league_rd_chart,
     render_league_tr_chart,
 )
 from .league_recent import (
+    DEFAULT_MULTI_LEAGUE_MATCHES,
     MAX_RECENT_LEAGUE_MATCHES,
     RecentLeagueMatch,
     build_multi_league_forward_nodes,
@@ -42,6 +48,17 @@ from .league_recent import (
     format_single_league_match,
     parse_recent_league_entries,
     parse_tetl_args,
+)
+from .quickplay_recent import (
+    DEFAULT_MULTI_QUICKPLAY_RECORDS,
+    MAX_RECENT_QUICKPLAY_RECORDS,
+    RecentQuickPlayRecord,
+    build_multi_quickplay_forward_nodes,
+    format_multi_quickplay_fallback_text,
+    format_single_quickplay_record,
+    merge_recent_quickplay_records,
+    parse_recent_quickplay_entries,
+    parse_tetq_args,
 )
 from .query_errors import (
     MISSING_BINDING_NOTE,
@@ -63,11 +80,13 @@ __plugin_meta__ = PluginMetadata(
     name="tetr_chercher",
     description=(
         "Query TETR.IO player stats, recent Tetra League matches, "
-        "RD decay status, and TR history charts."
+        "Quick Play records, RD decay status, and TR/RD history charts."
     ),
     usage=(
         "ttd tetr bind <username> / tetr / ttd tetr / "
-        "tetl [username] / tetl#<n> [username] / tetrd [username] / teth [username]"
+        "tetl[#<n>] [username] / tetls[#<n>] [username] / "
+        "tetq[#<n>] [username] / tetqs[#<n>] [username] / "
+        "tetrd [username] / teth [username]"
     ),
     config=Config,
 )
@@ -156,12 +175,39 @@ async def _tetl_arg_boundary_rule(
         return True
     if cmd_whitespace:
         return True
+    first_seg = cmd_arg[0] if len(cmd_arg) > 0 else None
+    if first_seg is not None and getattr(first_seg, "type", None) == "at":
+        return True
     return cmd_arg.extract_plain_text().startswith("#")
 
 
 tetl_matcher = on_command(
     "tetl",
     aliases=_command_case_aliases(("tetl",), ("ttd", "tetl")) - {("tetl",)},
+    rule=Rule(_tetl_arg_boundary_rule),
+    priority=1,
+    block=True,
+)
+
+tetls_matcher = on_command(
+    "tetls",
+    aliases=_command_case_aliases(("tetls",), ("ttd", "tetls")) - {("tetls",)},
+    rule=Rule(_tetl_arg_boundary_rule),
+    priority=1,
+    block=True,
+)
+
+tetq_matcher = on_command(
+    "tetq",
+    aliases=_command_case_aliases(("tetq",), ("ttd", "tetq")) - {("tetq",)},
+    rule=Rule(_tetl_arg_boundary_rule),
+    priority=1,
+    block=True,
+)
+
+tetqs_matcher = on_command(
+    "tetqs",
+    aliases=_command_case_aliases(("tetqs",), ("ttd", "tetqs")) - {("tetqs",)},
     rule=Rule(_tetl_arg_boundary_rule),
     priority=1,
     block=True,
@@ -527,25 +573,68 @@ async def _send_forward_nodes(
     return False
 
 
+def _resolve_target_username(
+    username: str | None,
+    qq_id: str | None,
+    sender_uid: str,
+) -> tuple[str | None, str | None]:
+    if username:
+        return username.lower(), None
+    lookup_uid = qq_id or sender_uid
+    if user_storage.has_user(lookup_uid):
+        return user_storage.get_single_user(lookup_uid), None
+    if lookup_uid == sender_uid:
+        return None, MISSING_BINDING_NOTE
+    return None, "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+
+def _parse_simple_target_args(args: Message | str) -> tuple[str | None, str | None]:
+    if isinstance(args, str):
+        cleaned = args.strip().lower()
+        return (cleaned or None), None
+
+    text_parts: list[str] = []
+    at_qqs: list[str] = []
+    for seg in args:
+        seg_type = getattr(seg, "type", None)
+        seg_data = getattr(seg, "data", None) or {}
+        if seg_type == "text":
+            text = str(seg_data.get("text") or "").strip()
+            if text:
+                text_parts.append(text)
+        elif seg_type == "at":
+            qq = str(seg_data.get("qq") or "").strip()
+            if not qq:
+                continue
+            if qq.lower() == "all":
+                raise TetrQueryError("invalid_request", "不能使用 @全体成员 作为查询目标")
+            at_qqs.append(qq)
+
+    if at_qqs and not text_parts and len(at_qqs) == 1:
+        return None, at_qqs[0]
+    if at_qqs:
+        raise TetrQueryError("invalid_request", "请只指定一个用户名或 @一位用户")
+
+    cleaned = " ".join(text_parts).strip().lower()
+    return (cleaned or None), None
+
+
 async def handle_tetl_query(
     bot: Bot,
     event: MessageEvent,
     matcher: Any,
-    args: str = "",
+    args: Message | str = "",
 ) -> None:
     try:
-        query = parse_tetl_args(args)
+        query = parse_tetl_args(args, default_count=1, command_name="tetl")
     except TetrQueryError as exc:
         await matcher.finish(format_query_failure(exc))
         return
 
     uid = str(event.get_user_id())
-    if query.username:
-        username = query.username.lower()
-    elif user_storage.has_user(uid):
-        username = user_storage.get_single_user(uid)
-    else:
-        await matcher.finish(MISSING_BINDING_NOTE)
+    username, err = _resolve_target_username(query.username, query.qq_id, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
         return
 
     try:
@@ -553,6 +642,56 @@ async def handle_tetl_query(
     except TetrQueryError as exc:
         logger.warning(
             f"[Tetrio] league recent query {username} (limit={query.count}) "
+            f"failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    if not matches:
+        await matcher.finish(f"玩家 {username} 暂无排位赛记录。")
+        return
+
+    if len(matches) < query.count:
+        await matcher.finish(
+            f"玩家 {username} 仅有 {len(matches)} 场排位赛记录，无法查看第 {query.count} 场。"
+        )
+        return
+
+    target_match = matches[query.count - 1]
+    if query.count == 1:
+        await matcher.finish(format_single_league_match(target_match))
+    else:
+        await matcher.finish(format_single_league_match(target_match, index=query.count))
+    return
+
+
+async def handle_tetls_query(
+    bot: Bot,
+    event: MessageEvent,
+    matcher: Any,
+    args: Message | str = "",
+) -> None:
+    try:
+        query = parse_tetl_args(
+            args,
+            default_count=DEFAULT_MULTI_LEAGUE_MATCHES,
+            command_name="tetls",
+        )
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    uid = str(event.get_user_id())
+    username, err = _resolve_target_username(query.username, query.qq_id, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
+        return
+
+    try:
+        matches = await fetch_recent_league_matches(username, limit=query.count)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] league recent list query {username} (limit={query.count}) "
             f"failed ({exc.kind}): {exc.reason}"
         )
         await matcher.finish(format_query_failure(exc))
@@ -576,6 +715,212 @@ async def handle_tetl_query(
         return
 
     await matcher.finish(format_multi_league_fallback_text(matches, query.count))
+    return
+
+
+async def _fetch_quickplay_stream(
+    client: Any,
+    encoded_name: str,
+    clean_name: str,
+    gamemode: str,
+    limit: int,
+) -> list[RecentQuickPlayRecord]:
+    url = f"https://ch.tetr.io/api/users/{encoded_name}/records/{gamemode}/recent?limit={limit}"
+    try:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            raise _failure_from_response(resp)
+        try:
+            json_data = resp.json()
+        except Exception as exc:
+            raise TetrQueryError(
+                "invalid_response", "TETR.IO 返回数据无法解析"
+            ) from exc
+
+        if not isinstance(json_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+        if not json_data.get("success"):
+            raise _failure_from_payload(json_data, 200)
+
+        raw_data = json_data.get("data")
+        if not isinstance(raw_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少 Quick Play 记录")
+
+        return parse_recent_quickplay_entries(
+            raw_data.get("entries"),
+            clean_name,
+            default_gamemode=gamemode,
+        )
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] quickplay {gamemode} fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def fetch_recent_quickplay_records(
+    username: str,
+    limit: int = 1,
+) -> list[RecentQuickPlayRecord]:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+    if limit < 1 or limit > MAX_RECENT_QUICKPLAY_RECORDS:
+        raise TetrQueryError(
+            "invalid_request",
+            f"局数范围为 1–{MAX_RECENT_QUICKPLAY_RECORDS}",
+        )
+
+    encoded_name = quote(clean_name, safe="")
+    modes = ("zenith", "zenithex")
+
+    async with _borrow_http_client() as client:
+        results = await asyncio.gather(
+            *(
+                _fetch_quickplay_stream(client, encoded_name, clean_name, mode, limit)
+                for mode in modes
+            ),
+            return_exceptions=True,
+        )
+
+    collected: list[RecentQuickPlayRecord] = []
+    errors: list[TetrQueryError] = []
+    for mode, outcome in zip(modes, results):
+        if isinstance(outcome, TetrQueryError):
+            errors.append(outcome)
+            logger.warning(
+                f"[Tetrio] quickplay {mode} query {clean_name} (limit={limit}) "
+                f"failed ({outcome.kind}): {outcome.reason}"
+            )
+        elif isinstance(outcome, BaseException):
+            err = TetrQueryError(
+                "unknown_error", f"查询异常：{type(outcome).__name__}: {outcome}"
+            )
+            errors.append(err)
+            logger.warning(
+                f"[Tetrio] quickplay {mode} query {clean_name} (limit={limit}) raised {outcome!r}"
+            )
+        else:
+            collected.extend(outcome)
+
+    if len(errors) == len(modes):
+        for err in errors:
+            if err.kind == "user_not_found":
+                raise err
+        raise errors[0]
+
+    if errors and not collected:
+        for err in errors:
+            if err.kind == "user_not_found":
+                raise err
+
+    return merge_recent_quickplay_records(collected, limit=limit)
+
+
+async def handle_tetq_query(
+    bot: Bot,
+    event: MessageEvent,
+    matcher: Any,
+    args: Message | str = "",
+) -> None:
+    try:
+        query = parse_tetq_args(args, default_count=1, command_name="tetq")
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    uid = str(event.get_user_id())
+    username, err = _resolve_target_username(query.username, query.qq_id, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
+        return
+
+    try:
+        records = await fetch_recent_quickplay_records(username, limit=query.count)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] quickplay recent query {username} (limit={query.count}) "
+            f"failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    if not records:
+        await matcher.finish(f"玩家 {username} 暂无 Quick Play 记录。")
+        return
+
+    if len(records) < query.count:
+        await matcher.finish(
+            f"玩家 {username} 仅有 {len(records)} 场 Quick Play 记录，无法查看第 {query.count} 场。"
+        )
+        return
+
+    target_record = records[query.count - 1]
+    if query.count == 1:
+        await matcher.finish(format_single_quickplay_record(target_record))
+    else:
+        await matcher.finish(
+            format_single_quickplay_record(target_record, index=query.count)
+        )
+    return
+
+
+async def handle_tetqs_query(
+    bot: Bot,
+    event: MessageEvent,
+    matcher: Any,
+    args: Message | str = "",
+) -> None:
+    try:
+        query = parse_tetq_args(
+            args,
+            default_count=DEFAULT_MULTI_QUICKPLAY_RECORDS,
+            command_name="tetqs",
+        )
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    uid = str(event.get_user_id())
+    username, err = _resolve_target_username(query.username, query.qq_id, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
+        return
+
+    try:
+        records = await fetch_recent_quickplay_records(username, limit=query.count)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] quickplay recent list query {username} (limit={query.count}) "
+            f"failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    if not records:
+        await matcher.finish(f"玩家 {username} 暂无 Quick Play 记录。")
+        return
+
+    if query.count == 1:
+        await matcher.finish(format_single_quickplay_record(records[0]))
+        return
+
+    nodes = build_multi_quickplay_forward_nodes(
+        records,
+        requested_count=query.count,
+        bot_self_id=str(bot.self_id),
+    )
+    if await _send_forward_nodes(bot, event, nodes):
+        await matcher.finish()
+        return
+
+    await matcher.finish(format_multi_quickplay_fallback_text(records, query.count))
     return
 
 
@@ -678,17 +1023,18 @@ async def fetch_rd_decay_status(username: str) -> LeagueRdStatus:
 async def handle_tetrd_query(
     event: MessageEvent,
     matcher: Any,
-    args: str = "",
+    args: Message | str = "",
 ) -> None:
     uid = str(event.get_user_id())
-    arg_name = args.strip().lower()
+    try:
+        arg_name, target_qq = _parse_simple_target_args(args)
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
 
-    if arg_name:
-        username = arg_name
-    elif user_storage.has_user(uid):
-        username = user_storage.get_single_user(uid)
-    else:
-        await matcher.finish(MISSING_BINDING_NOTE)
+    username, err = _resolve_target_username(arg_name, target_qq, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
         return
 
     try:
@@ -772,6 +1118,185 @@ async def _fetch_league_flows(usernames: list[str]) -> list[LeagueFlowData]:
             _BATCH_CLIENT.reset(token)
 
 
+_RD_HISTORY_DAYS = 15
+_RD_HISTORY_PAGE_LIMIT = 100
+_RD_HISTORY_MAX_PAGES = 3
+_RD_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _parse_iso_ts_for_rd(raw_ts: str | None) -> datetime | None:
+    if not raw_ts:
+        return None
+    try:
+        normalized = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_RD_DISPLAY_TZ)
+    return dt.astimezone(_RD_DISPLAY_TZ)
+
+
+def _extract_prisecter_cursor(entry: Any) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    p = entry.get("p")
+    if not isinstance(p, dict):
+        return None
+    pri = p.get("pri")
+    sec = p.get("sec")
+    ter = p.get("ter")
+    if pri is None or sec is None or ter is None:
+        return None
+    return f"{pri}:{sec}:{ter}"
+
+
+async def fetch_rd_history(
+    username: str,
+    *,
+    days: int = _RD_HISTORY_DAYS,
+    now: datetime | None = None,
+) -> RdHistoryData:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+
+    encoded_name = quote(clean_name, safe="")
+    summary_url = f"https://ch.tetr.io/api/users/{encoded_name}/summaries"
+    ref_now = now if now is not None else datetime.now(_RD_DISPLAY_TZ)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=_RD_DISPLAY_TZ)
+    else:
+        ref_now = ref_now.astimezone(_RD_DISPLAY_TZ)
+    cutoff = ref_now - timedelta(days=days)
+
+    try:
+        async with _borrow_http_client() as client:
+            resp = await client.get(summary_url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                summary_json = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+
+            if not isinstance(summary_json, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+            if not summary_json.get("success"):
+                raise _failure_from_payload(summary_json, 200)
+
+            raw_summary = summary_json.get("data")
+            if not isinstance(raw_summary, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
+
+            rd_status = parse_rd_status_from_summary(
+                raw_summary, fallback_username=clean_name
+            )
+            samples: list[RdMatchSample] = []
+            seen_ids: set[str] = set()
+
+            if rd_status.gamesplayed > 0:
+                after_cursor: str | None = None
+                for _page in range(_RD_HISTORY_MAX_PAGES):
+                    recent_url = (
+                        f"https://ch.tetr.io/api/users/{encoded_name}/records/league/recent"
+                        f"?limit={_RD_HISTORY_PAGE_LIMIT}"
+                    )
+                    if after_cursor:
+                        recent_url += f"&after={quote(after_cursor, safe=':')}"
+
+                    recent_resp = await client.get(recent_url)
+                    if recent_resp.status_code != 200:
+                        logger.warning(
+                            f"[Tetrio] teth rd recent fetch returned HTTP {recent_resp.status_code}"
+                        )
+                        break
+                    try:
+                        recent_json = recent_resp.json()
+                    except Exception as exc:
+                        logger.warning(f"[Tetrio] teth rd recent parse failed: {exc}")
+                        break
+
+                    if (
+                        not isinstance(recent_json, dict)
+                        or not recent_json.get("success")
+                        or not isinstance(recent_json.get("data"), dict)
+                    ):
+                        break
+
+                    entries = recent_json["data"].get("entries")
+                    if not isinstance(entries, list) or not entries:
+                        break
+
+                    parsed = parse_recent_league_entries(entries, clean_name)
+                    oldest_dt: datetime | None = None
+                    for match in parsed:
+                        if match.record_id and match.record_id in seen_ids:
+                            continue
+                        if match.record_id:
+                            seen_ids.add(match.record_id)
+                        match_dt = _parse_iso_ts_for_rd(match.timestamp)
+                        if match_dt is None:
+                            continue
+                        if oldest_dt is None or match_dt < oldest_dt:
+                            oldest_dt = match_dt
+                        samples.append(
+                            RdMatchSample(
+                                timestamp=match_dt,
+                                rd_before=match.self_player.rd_before,
+                                rd_after=match.self_player.rd_after,
+                            )
+                        )
+
+                    if len(entries) < _RD_HISTORY_PAGE_LIMIT:
+                        break
+                    if oldest_dt is not None and oldest_dt < cutoff:
+                        break
+                    after_cursor = _extract_prisecter_cursor(entries[-1])
+                    if not after_cursor:
+                        break
+
+            samples.sort(key=lambda item: item.timestamp)
+            return RdHistoryData(
+                username=rd_status.username,
+                current_rd=rd_status.rd,
+                decaying=rd_status.decaying,
+                gamesplayed=rd_status.gamesplayed,
+                matches=tuple(samples),
+            )
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] rd history fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def _fetch_rd_histories(usernames: list[str]) -> list[RdHistoryData]:
+    if len(usernames) == 1:
+        return [await fetch_rd_history(usernames[0])]
+
+    async def _fetch_labeled(name: str) -> RdHistoryData:
+        try:
+            return await fetch_rd_history(name)
+        except TetrQueryError as exc:
+            raise TetrQueryError(exc.kind, f"{name}: {exc.reason}") from exc
+
+    async with _borrow_http_client() as shared_client:
+        token = _BATCH_CLIENT.set(shared_client)
+        try:
+            return list(await asyncio.gather(*(_fetch_labeled(name) for name in usernames)))
+        finally:
+            _BATCH_CLIENT.reset(token)
+
+
 async def handle_teth_query(
     event: MessageEvent,
     matcher: Any,
@@ -797,6 +1322,37 @@ async def handle_teth_query(
             return
         if opponent_name != primary_name:
             usernames.append(opponent_name)
+
+    if query.metric == "rd":
+        try:
+            histories = await _fetch_rd_histories(usernames)
+        except TetrQueryError as exc:
+            logger.warning(
+                f"[Tetrio] teth rd query {','.join(usernames)} failed ({exc.kind}): {exc.reason}"
+            )
+            await matcher.finish(format_query_failure(exc))
+            return
+
+        if not any(h.current_rd is not None or h.matches for h in histories):
+            if len(histories) == 1:
+                await matcher.finish(f"玩家 {histories[0].username} 本赛季暂无排位 RD 记录。")
+            else:
+                await matcher.finish(
+                    f"玩家 {histories[0].username} 与 {histories[1].username} 本赛季均暂无排位 RD 记录。"
+                )
+            return
+
+        try:
+            chart_bytes = await asyncio.to_thread(render_league_rd_chart, histories)
+        except Exception as exc:
+            logger.exception(
+                f"[Tetrio] teth rd chart render failed for {','.join(usernames)}: {exc}"
+            )
+            await matcher.finish(f"❌ 生成 RD 历史曲线失败：{type(exc).__name__}: {exc}")
+            return
+
+        await matcher.finish(MessageSegment.image(chart_bytes))
+        return
 
     try:
         flows = await _fetch_league_flows(usernames)
@@ -829,16 +1385,17 @@ async def handle_teth_query(
     return
 
 
-async def handle_query(event: MessageEvent, matcher: Any, args: str = "") -> None:
+async def handle_query(event: MessageEvent, matcher: Any, args: Message | str = "") -> None:
     uid = str(event.get_user_id())
-    arg_name = args.strip().lower()
+    try:
+        arg_name, target_qq = _parse_simple_target_args(args)
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
 
-    if arg_name:
-        username = arg_name
-    elif user_storage.has_user(uid):
-        username = user_storage.get_single_user(uid)
-    else:
-        await matcher.finish(MISSING_BINDING_NOTE)
+    username, err = _resolve_target_username(arg_name, target_qq, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
         return
 
     try:
@@ -918,7 +1475,7 @@ async def _handle_bind(event: MessageEvent, args: Message = CommandArg()) -> Non
 
 @query_matcher.handle()
 async def _handle_query(event: MessageEvent, args: Message = CommandArg()) -> None:
-    await handle_query(event, query_matcher, args.extract_plain_text())
+    await handle_query(event, query_matcher, args)
 
 
 @tetl_matcher.handle()
@@ -927,12 +1484,39 @@ async def _handle_tetl(
     event: MessageEvent,
     args: Message = CommandArg(),
 ) -> None:
-    await handle_tetl_query(bot, event, tetl_matcher, args.extract_plain_text())
+    await handle_tetl_query(bot, event, tetl_matcher, args)
+
+
+@tetls_matcher.handle()
+async def _handle_tetls(
+    bot: Bot,
+    event: MessageEvent,
+    args: Message = CommandArg(),
+) -> None:
+    await handle_tetls_query(bot, event, tetls_matcher, args)
+
+
+@tetq_matcher.handle()
+async def _handle_tetq(
+    bot: Bot,
+    event: MessageEvent,
+    args: Message = CommandArg(),
+) -> None:
+    await handle_tetq_query(bot, event, tetq_matcher, args)
+
+
+@tetqs_matcher.handle()
+async def _handle_tetqs(
+    bot: Bot,
+    event: MessageEvent,
+    args: Message = CommandArg(),
+) -> None:
+    await handle_tetqs_query(bot, event, tetqs_matcher, args)
 
 
 @tetrd_matcher.handle()
 async def _handle_tetrd(event: MessageEvent, args: Message = CommandArg()) -> None:
-    await handle_tetrd_query(event, tetrd_matcher, args.extract_plain_text())
+    await handle_tetrd_query(event, tetrd_matcher, args)
 
 
 @teth_matcher.handle()

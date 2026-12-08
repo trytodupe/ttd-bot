@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from .query_errors import TetrQueryError
 
 MAX_RECENT_LEAGUE_MATCHES = 50
+DEFAULT_MULTI_LEAGUE_MATCHES = 5
 FORWARD_NODE_NAME = "TETR.IO 排位记录"
 _DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -18,6 +19,7 @@ class TetlQuery:
     count: int
     username: str | None
     explicit_count: bool = False
+    qq_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,34 +59,84 @@ class RecentLeagueMatch:
     duration_ms: int | None = None
 
 
+def _tokenize_recent_args(raw_args: Any) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    if isinstance(raw_args, str):
+        for part in raw_args.strip().split():
+            tokens.append(("text", part))
+        return tokens
+
+    for seg in raw_args:
+        seg_type = getattr(seg, "type", None)
+        seg_data = getattr(seg, "data", None) or {}
+        if seg_type == "text":
+            text = str(seg_data.get("text") or "")
+            for part in text.strip().split():
+                tokens.append(("text", part))
+        elif seg_type == "at":
+            qq = str(seg_data.get("qq") or "").strip()
+            if not qq:
+                continue
+            if qq.lower() == "all":
+                raise TetrQueryError("invalid_request", "不能使用 @全体成员 作为查询目标")
+            tokens.append(("at", qq))
+    return tokens
+
+
 def parse_tetl_args(
-    raw_args: str,
+    raw_args: Any,
     *,
     max_count: int = MAX_RECENT_LEAGUE_MATCHES,
+    default_count: int = 1,
+    command_name: str = "tetl",
 ) -> TetlQuery:
-    stripped = raw_args.strip()
-    if not stripped:
-        return TetlQuery(count=1, username=None, explicit_count=False)
+    tokens = _tokenize_recent_args(raw_args)
+    if not tokens:
+        return TetlQuery(count=default_count, username=None, explicit_count=False, qq_id=None)
 
-    parts = stripped.split(None, 1)
-    first = parts[0]
-    if first.startswith("#"):
-        count_text = first[1:]
+    count = default_count
+    explicit_count = False
+    first_kind, first_val = tokens[0]
+    if first_kind == "text" and first_val.startswith("#"):
+        count_text = first_val[1:]
         if not count_text or not count_text.isascii() or not count_text.isdigit():
             raise TetrQueryError(
                 "invalid_request",
-                f"局数必须为 1–{max_count} 之间的正整数，例如：tetl#7 或 tetl#7 <用户名>",
+                f"局数必须为 1–{max_count} 之间的正整数，例如：{command_name}#3 或 {command_name}#3 <用户名/@用户>",
             )
         count = int(count_text)
         if count < 1 or count > max_count:
             raise TetrQueryError(
                 "invalid_request",
-                f"局数范围为 1–{max_count}，例如：tetl#7 或 tetl#7 <用户名>",
+                f"局数范围为 1–{max_count}，例如：{command_name}#3 或 {command_name}#3 <用户名/@用户>",
             )
-        username = parts[1].strip() if len(parts) > 1 else ""
-        return TetlQuery(count=count, username=username or None, explicit_count=True)
+        explicit_count = True
+        tokens = tokens[1:]
 
-    return TetlQuery(count=1, username=stripped, explicit_count=False)
+    if not tokens:
+        return TetlQuery(count=count, username=None, explicit_count=explicit_count, qq_id=None)
+
+    if len(tokens) == 1 and tokens[0][0] == "at":
+        return TetlQuery(
+            count=count,
+            username=None,
+            explicit_count=explicit_count,
+            qq_id=tokens[0][1],
+        )
+
+    if any(kind == "at" for kind, _ in tokens):
+        raise TetrQueryError(
+            "invalid_request",
+            f"格式错误，请使用：{command_name} [用户名/@用户] 或 {command_name}#<数字> [用户名/@用户]",
+        )
+
+    username = " ".join(val for _, val in tokens).strip()
+    return TetlQuery(
+        count=count,
+        username=username or None,
+        explicit_count=explicit_count,
+        qq_id=None,
+    )
 
 
 def _optional_float(value: Any) -> float | None:
@@ -446,8 +498,12 @@ def format_single_league_match(
     match: RecentLeagueMatch,
     *,
     now: datetime | None = None,
+    index: int = 1,
 ) -> str:
-    header = f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录："
+    if index > 1:
+        header = f"玩家 {match.self_player.username} 最近第 {index} 场在 TETR.IO 的排位赛记录："
+    else:
+        header = f"玩家 {match.self_player.username} 最近在 TETR.IO 的排位赛记录："
     time_line = _format_match_time_line(match, now=now)
     if time_line:
         header = f"{header}\n{time_line}"

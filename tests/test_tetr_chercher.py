@@ -1102,7 +1102,7 @@ def test_tetl_multi_match_sends_group_forward_msg(
     async def fake_finish(message=None, **kwargs):
         finish_calls.append(message)
 
-    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module.tetls_matcher, "finish", fake_finish)
 
     bot = SimpleNamespace(self_id="99999", call_api=fake_call_api)
     event = GroupMessageEvent.model_validate(
@@ -1115,14 +1115,14 @@ def test_tetl_multi_match_sends_group_forward_msg(
             "group_id": 54321,
             "message_type": "group",
             "message_id": 1,
-            "message": [{"type": "text", "data": {"text": "tetl#7"}}],
-            "raw_message": "tetl#7",
+            "message": [{"type": "text", "data": {"text": "tetls#7"}}],
+            "raw_message": "tetls#7",
             "font": 0,
             "sender": {"user_id": 12345, "nickname": "tester"},
         }
     )
 
-    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#7"))
+    asyncio.run(module.handle_tetls_query(bot, event, module.tetls_matcher, "#7"))
 
     assert requested_urls == [
         "https://ch.tetr.io/api/users/fluctuate/records/league/recent?limit=7"
@@ -1175,7 +1175,7 @@ def test_tetl_multi_match_private_forward_and_fallback_on_failure(
     async def fake_finish(message=None, **kwargs):
         captured["message"] = message
 
-    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module.tetls_matcher, "finish", fake_finish)
 
     bot = SimpleNamespace(self_id="99999", call_api=failing_call_api)
     event = PrivateMessageEvent.model_validate(
@@ -1187,14 +1187,14 @@ def test_tetl_multi_match_private_forward_and_fallback_on_failure(
             "user_id": 12345,
             "message_type": "private",
             "message_id": 2,
-            "message": [{"type": "text", "data": {"text": "tetl#2 fluctuate"}}],
-            "raw_message": "tetl#2 fluctuate",
+            "message": [{"type": "text", "data": {"text": "tetls#2 fluctuate"}}],
+            "raw_message": "tetls#2 fluctuate",
             "font": 0,
             "sender": {"user_id": 12345, "nickname": "tester"},
         }
     )
 
-    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#2 fluctuate"))
+    asyncio.run(module.handle_tetls_query(bot, event, module.tetls_matcher, "#2 fluctuate"))
 
     assert len(api_calls) == 1
     assert api_calls[0][0] == "send_private_forward_msg"
@@ -1784,6 +1784,743 @@ def test_handle_teth_vs_flow_and_at_resolution(
     )
     assert isinstance(captured[-1], MessageSegment)
     assert captured[-1].type == "image"
+
+
+def test_parse_teth_rd_args_variants(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+    from tetr_chercher.league_graph import TethQuery, TethTarget, parse_teth_args
+
+    assert parse_teth_args("rd") == TethQuery(primary=TethTarget(), metric="rd")
+    assert parse_teth_args("RD Alice") == TethQuery(
+        primary=TethTarget(username="alice"), metric="rd"
+    )
+    assert parse_teth_args("rd vs Bob") == TethQuery(
+        primary=TethTarget(),
+        opponent=TethTarget(username="bob"),
+        metric="rd",
+    )
+    assert parse_teth_args(
+        Message(
+            [
+                MessageSegment.text("rd "),
+                MessageSegment.at("11111"),
+                MessageSegment.text(" vs "),
+                MessageSegment.at("22222"),
+            ]
+        )
+    ) == TethQuery(
+        primary=TethTarget(qq_id="11111"),
+        opponent=TethTarget(qq_id="22222"),
+        metric="rd",
+    )
+
+
+def test_build_rd_timeline_reconstructs_grace_decay_and_renders_png(
+    tetr_chercher_modules,
+):
+    from datetime import datetime, timedelta, timezone
+    from tetr_chercher.league_graph import (
+        RdHistoryData,
+        RdMatchSample,
+        build_rd_timeline,
+        render_league_rd_chart,
+    )
+
+    now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+    # Match 14d ago, then 10d gap (7d grace + 3d decay) -> match 4d ago -> flat to now
+    hist_a = RdHistoryData(
+        username="alpha",
+        current_rd=88.5,
+        decaying=False,
+        gamesplayed=50,
+        matches=(
+            RdMatchSample(now - timedelta(days=14), 92.0, 90.0),
+            RdMatchSample(now - timedelta(days=4), 93.0, 88.5),
+        ),
+    )
+    tl_a = build_rd_timeline(hist_a, days=15, now=now)
+    assert tl_a.match_count == 2
+    assert len(tl_a.decay_spans) == 1
+    span_start, span_end = tl_a.decay_spans[0]
+    assert round((span_end - span_start).total_seconds() / 86400.0, 2) == 3.0
+
+    # Player currently decaying for 4 days past grace (last match 11d ago)
+    hist_b = RdHistoryData(
+        username="beta",
+        current_rd=102.0,
+        decaying=True,
+        gamesplayed=30,
+        matches=(RdMatchSample(now - timedelta(days=11), 99.0, 98.0),),
+    )
+    tl_b = build_rd_timeline(hist_b, days=15, now=now)
+    assert tl_b.match_count == 1
+    assert len(tl_b.decay_spans) == 1
+    b_start, b_end = tl_b.decay_spans[0]
+    assert round((b_end - b_start).total_seconds() / 86400.0, 2) == 4.0
+
+    png_single = render_league_rd_chart(hist_a, now=now)
+    assert png_single.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(png_single) > 10_000
+
+    png_vs = render_league_rd_chart([hist_a, hist_b], now=now)
+    assert png_vs.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_handle_teth_rd_query_sends_image_and_handles_empty(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "alice")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.teth_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Valid RD history -> sends image
+    summary_payload = {
+        "success": True,
+        "data": {
+            "40l": {"record": {"user": {"username": "alice"}}},
+            "league": {"gamesplayed": 20, "rd": 89.5, "decaying": False, "tr": 19000.0},
+        },
+    }
+    recent_payload = {
+        "success": True,
+        "data": {
+            "entries": [
+                {
+                    "_id": "m1",
+                    "ts": "2026-11-29T10:00:00.000Z",
+                    "results": {
+                        "leaderboard": [
+                            {"id": "u1", "username": "alice", "wins": 5, "stats": {}},
+                            {"id": "u2", "username": "bob", "wins": 2, "stats": {}},
+                        ]
+                    },
+                    "extras": {
+                        "result": "victory",
+                        "league": {
+                            "u1": [{"rd": 91.0, "tr": 18900}, {"rd": 89.5, "tr": 19000}],
+                            "u2": [{"rd": 80.0, "tr": 19100}, {"rd": 79.5, "tr": 19000}],
+                        },
+                    },
+                }
+            ]
+        },
+    }
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, summary_payload), _FakeResponse(200, recent_payload)],
+    )
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, "rd"))
+    assert isinstance(captured[-1], MessageSegment)
+    assert captured[-1].type == "image"
+
+    # 2. Unplayed -> text notice
+    empty_summary = {
+        "success": True,
+        "data": {
+            "40l": {"record": {"user": {"username": "fresh"}}},
+            "league": {"gamesplayed": 0, "rd": -1, "decaying": False},
+        },
+    }
+    _install_fake_client(monkeypatch, module, [_FakeResponse(200, empty_summary)])
+    asyncio.run(module.handle_teth_query(event, module.teth_matcher, "rd fresh"))
+    assert captured[-1] == "玩家 fresh 本赛季暂无排位 RD 记录。"
+
+
+# ── Indexed tetl#<n> & Recent Quick Play (tetq / tetqs) ──────────────────
+
+
+def test_tetl_hash_index_returns_nth_recent_match_or_insufficient_notice(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "fluctuate")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # #2 returns the 2nd most recent match as a single message
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [
+            _FakeResponse(
+                200,
+                {"success": True, "data": {"entries": [_victory_entry(), _defeat_entry()]}},
+            )
+        ],
+    )
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#2"))
+    msg = str(captured[-1])
+    assert msg.startswith("玩家 fluctuate 最近第 2 场在 TETR.IO 的排位赛记录：")
+    assert "3 - 7 落败 （FT7）" in msg
+    assert "7 - 1 获胜" not in msg
+
+    # #3 when only 2 matches exist -> clear insufficient notice
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [
+            _FakeResponse(
+                200,
+                {"success": True, "data": {"entries": [_victory_entry(), _defeat_entry()]}},
+            )
+        ],
+    )
+    asyncio.run(module.handle_tetl_query(bot, event, module.tetl_matcher, "#3"))
+    assert captured[-1] == "玩家 fluctuate 仅有 2 场排位赛记录，无法查看第 3 场。"
+
+
+def _quickplay_entry(
+    *,
+    record_id: str = "qp_1",
+    replay_id: str | None = "d6e8e3a31f46",
+    gamemode: str = "zenith",
+    ts: str = "2026-12-08T12:38:50.647Z",
+    pri: int = 1796733530647,
+    pb: bool = True,
+    altitude: float = 3176.74195,
+    floor: int = 10,
+    peak_rank: float = 13.85115,
+    finaltime: float = 180368.33,
+    apm: float = 313.029,
+    pps: float = 3.3099,
+    vsscore: float = 529.4769,
+    kills: int = 7,
+    topbtb: int = 71,
+    topcombo: int = 4,
+    gameoverreason: str = "garbagesmash",
+    mods: list[str] | None = None,
+    final_pos: int | None = 1,
+    final_count: int | None = 522,
+    peak_pos: int | None = 1,
+    peak_count: int | None = 529,
+) -> dict:
+    return {
+        "_id": record_id,
+        "replayid": replay_id,
+        "gamemode": gamemode,
+        "pb": pb,
+        "ts": ts,
+        "results": {
+            "aggregatestats": {"apm": apm, "pps": pps, "vsscore": vsscore},
+            "stats": {
+                "kills": kills,
+                "topbtb": topbtb,
+                "topcombo": topcombo,
+                "finaltime": finaltime,
+                "zenith": {
+                    "altitude": altitude,
+                    "floor": floor,
+                    "peakrank": peak_rank,
+                },
+            },
+            "gameoverreason": gameoverreason,
+        },
+        "extras": {
+            "zenith": {
+                "mods": ["allspin_reversed"] if mods is None else mods,
+                "finalPos": final_pos,
+                "finalCount": final_count,
+                "peakPos": peak_pos,
+                "peakCount": peak_count,
+            }
+        },
+        "p": {"pri": pri, "sec": 0, "ter": 0},
+    }
+
+
+def _install_url_routed_client(monkeypatch, module, responder):
+    class _RoutedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str):
+            result = responder(url)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: _RoutedClient())
+
+
+def test_tetls_tetq_tetqs_matchers_and_trie_precedence(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message
+    from nonebot.rule import TrieRule
+
+    module, _, _ = tetr_chercher_modules
+
+    def command_set(matcher):
+        for checker in matcher.rule.checkers:
+            call = getattr(checker, "call", None)
+            cmds = getattr(call, "cmds", None)
+            if cmds is not None:
+                return {tuple(cmd) for cmd in cmds}
+        return set()
+
+    assert ("tetls",) in command_set(module.tetls_matcher)
+    assert ("TtD", "tEtLs") in command_set(module.tetls_matcher)
+    assert ("tetq",) in command_set(module.tetq_matcher)
+    assert ("TtD", "tEtQ") in command_set(module.tetq_matcher)
+    assert ("tetqs",) in command_set(module.tetqs_matcher)
+    assert ("TtD", "tEtQs") in command_set(module.tetqs_matcher)
+
+    cmd_start = next(iter(nonebot.get_driver().config.command_start), "")
+    for raw_text, expected_cmd, expected_arg in (
+        ("tetl#3 fluctuate", ("tetl",), "#3 fluctuate"),
+        ("tetls#3 fluctuate", ("tetls",), "#3 fluctuate"),
+        ("tetq#2 miinhuyvcl", ("tetq",), "#2 miinhuyvcl"),
+        ("tetqs#3 miinhuyvcl", ("tetqs",), "#3 miinhuyvcl"),
+    ):
+        event = SimpleNamespace(
+            get_type=lambda: "message",
+            get_message=lambda text=raw_text: Message(f"{cmd_start}{text}"),
+        )
+        parsed = TrieRule.get_value(SimpleNamespace(), event, {})
+        assert parsed["command"] == expected_cmd
+        assert parsed["command_arg"].extract_plain_text() == expected_arg
+
+
+def test_tetq_single_record_formats_exact_template(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from datetime import datetime
+    from tetr_chercher import quickplay_recent
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "miinhuyvcl")
+
+    fixed_now = datetime.fromisoformat("2026-12-08T22:38:51+08:00")
+    monkeypatch.setattr(
+        module,
+        "format_single_quickplay_record",
+        lambda rec, **kw: quickplay_recent.format_single_quickplay_record(
+            rec, now=fixed_now, **kw
+        ),
+    )
+
+    def responder(url: str):
+        if "/records/zenith/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [_quickplay_entry()]}})
+        if "/records/zenithex/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": []}})
+        raise AssertionError(f"Unexpected url: {url}")
+
+    _install_url_routed_client(monkeypatch, module, responder)
+
+    captured: dict[str, object] = {}
+
+    async def fake_finish(message=None, **kwargs):
+        captured["message"] = message
+
+    monkeypatch.setattr(module.tetq_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, ""))
+
+    expected = (
+        "玩家 miinhuyvcl 最近在 TETR.IO 的 Quick Play 记录：\n"
+        "游玩时间：2026-12-08 20:38 (-2h) 用时 3:00\n"
+        "\n"
+        "高度：3,176.74m (F10) 🏆 PB\n"
+        "排名：#1 / 522（最高 #1 / 529）\n"
+        "模组：All-Spin (Reversed)\n"
+        "死亡原因：被垃圾行击杀\n"
+        "\n"
+        "本场数据：\n"
+        "313.03APM 3.31PPS 529.48VS分数\n"
+        "击杀：7 | 最高推进器：13.85 | 最高 B2B：71 | 最高连击：4\n"
+        "回放：https://tetr.io/#R:d6e8e3a31f46"
+    )
+    assert captured["message"] == expected
+
+
+def test_tetq_merges_zenith_and_zenithex_and_supports_nth_index(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    older_normal = _quickplay_entry(
+        record_id="qp_old",
+        replay_id="aaa111",
+        gamemode="zenith",
+        ts="2026-12-08T10:00:00.000Z",
+        pri=1796724000000,
+        pb=False,
+        altitude=1200.5,
+        floor=6,
+        mods=[],
+    )
+    newer_ex = _quickplay_entry(
+        record_id="qp_new_ex",
+        replay_id="bbb222",
+        gamemode="zenithex",
+        ts="2026-12-08T12:09:31.682Z",
+        pri=1796731771682,
+        pb=False,
+        altitude=3.14,
+        floor=1,
+        peak_rank=2.13,
+        finaltime=5400,
+        apm=55.56,
+        pps=4.81,
+        vsscore=92.59,
+        kills=0,
+        topbtb=4,
+        topcombo=3,
+        gameoverreason="topout",
+        mods=["expert"],
+        final_pos=425,
+        final_count=453,
+        peak_pos=425,
+        peak_count=453,
+    )
+
+    def responder(url: str):
+        if "/records/zenith/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [older_normal]}})
+        if "/records/zenithex/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [newer_ex]}})
+        raise AssertionError(f"Unexpected url: {url}")
+
+    _install_url_routed_client(monkeypatch, module, responder)
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetq_matcher, "finish", fake_finish)
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # Latest (#1) picks the newer zenithex run and omits duplicate peak position
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "miinhuyvcl"))
+    first_msg = str(captured[-1])
+    assert "高度：3.14m (F1)" in first_msg
+    assert "排名：#425 / 453\n" in first_msg
+    assert "最高 #" not in first_msg
+    assert "模组：Expert" in first_msg
+    assert "死亡原因：顶出" in first_msg
+    assert "回放：https://tetr.io/#R:bbb222" in first_msg
+
+    # #2 picks the older normal zenith run
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "#2 miinhuyvcl"))
+    second_msg = str(captured[-1])
+    assert second_msg.startswith("玩家 miinhuyvcl 最近第 2 场在 TETR.IO 的 Quick Play 记录：")
+    assert "高度：1,200.50m (F6)" in second_msg
+    assert "模组：" not in second_msg
+    assert "回放：https://tetr.io/#R:aaa111" in second_msg
+
+    # #3 exceeds available 2 runs
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "#3 miinhuyvcl"))
+    assert captured[-1] == "玩家 miinhuyvcl 仅有 2 场 Quick Play 记录，无法查看第 3 场。"
+
+
+def test_tetqs_group_forward_and_private_fallback(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "miinhuyvcl")
+
+    requested_urls: list[str] = []
+    normal_entry = _quickplay_entry(record_id="qp_n1", ts="2026-12-08T12:38:50.647Z")
+    ex_entry = _quickplay_entry(
+        record_id="qp_e1",
+        replay_id="33eff530cf2d",
+        gamemode="zenithex",
+        ts="2026-12-08T12:09:31.682Z",
+        pri=1796731771682,
+        pb=False,
+        altitude=3.14,
+        floor=1,
+        kills=0,
+        mods=["expert"],
+        gameoverreason="topout",
+        final_pos=425,
+        final_count=453,
+        peak_pos=425,
+        peak_count=453,
+    )
+
+    def responder(url: str):
+        requested_urls.append(url)
+        if "/records/zenith/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [normal_entry]}})
+        if "/records/zenithex/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [ex_entry]}})
+        raise AssertionError(f"Unexpected url: {url}")
+
+    _install_url_routed_client(monkeypatch, module, responder)
+
+    api_calls: list[tuple[str, dict]] = []
+
+    async def fake_call_api(api: str, **kwargs):
+        api_calls.append((api, kwargs))
+        return {"message_id": 1}
+
+    finish_calls: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        finish_calls.append(message)
+
+    monkeypatch.setattr(module.tetqs_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999", call_api=fake_call_api)
+    group_event = GroupMessageEvent.model_validate(
+        {
+            "time": 1700000000,
+            "self_id": 99999,
+            "post_type": "message",
+            "sub_type": "normal",
+            "user_id": 12345,
+            "group_id": 54321,
+            "message_type": "group",
+            "message_id": 10,
+            "message": [{"type": "text", "data": {"text": "tetqs#3"}}],
+            "raw_message": "tetqs#3",
+            "font": 0,
+            "sender": {"user_id": 12345, "nickname": "tester"},
+        }
+    )
+
+    asyncio.run(module.handle_tetqs_query(bot, group_event, module.tetqs_matcher, "#3"))
+
+    assert sorted(requested_urls) == [
+        "https://ch.tetr.io/api/users/miinhuyvcl/records/zenith/recent?limit=3",
+        "https://ch.tetr.io/api/users/miinhuyvcl/records/zenithex/recent?limit=3",
+    ]
+    assert len(api_calls) == 1
+    assert api_calls[0][0] == "send_group_forward_msg"
+    nodes = api_calls[0][1]["messages"]
+    assert len(nodes) == 3  # 1 summary + 2 records
+    assert "普通 1 场 / EX 1 场" in nodes[0]["data"]["content"]
+    assert "请求 3 场，共找到 2 场" in nodes[0]["data"]["content"]
+    assert "最高高度：3,176.74m (F10)" in nodes[0]["data"]["content"]
+    assert "总击杀：7" in nodes[0]["data"]["content"]
+    assert nodes[1]["data"]["content"].startswith("#1\n游玩时间：")
+    assert nodes[2]["data"]["content"].startswith("#2\n游玩时间：")
+    assert finish_calls == [None]
+
+    # Private fallback when forward fails + default count (5) when no #n provided
+    requested_urls.clear()
+    finish_calls.clear()
+
+    async def failing_call_api(api: str, **kwargs):
+        raise RuntimeError("forward rejected")
+
+    private_bot = SimpleNamespace(self_id="99999", call_api=failing_call_api)
+    private_event = PrivateMessageEvent.model_validate(
+        {
+            "time": 1700000000,
+            "self_id": 99999,
+            "post_type": "message",
+            "sub_type": "friend",
+            "user_id": 12345,
+            "message_type": "private",
+            "message_id": 11,
+            "message": [{"type": "text", "data": {"text": "tetqs"}}],
+            "raw_message": "tetqs",
+            "font": 0,
+            "sender": {"user_id": 12345, "nickname": "tester"},
+        }
+    )
+    asyncio.run(module.handle_tetqs_query(private_bot, private_event, module.tetqs_matcher, ""))
+    assert sorted(requested_urls) == [
+        "https://ch.tetr.io/api/users/miinhuyvcl/records/zenith/recent?limit=5",
+        "https://ch.tetr.io/api/users/miinhuyvcl/records/zenithex/recent?limit=5",
+    ]
+    fallback_text = str(finish_calls[-1])
+    assert "玩家 miinhuyvcl 最近在 TETR.IO 的 2 场 Quick Play 记录" in fallback_text
+    assert "回放：https://tetr.io/#R:d6e8e3a31f46" in fallback_text
+
+
+def test_tetq_error_and_partial_degradation_handling(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetq_matcher, "finish", fake_finish)
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Unbound user
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, ""))
+    assert captured[-1] == _EXPECTED_MISSING_BINDING_NOTE
+
+    # 2. Both streams empty
+    _install_url_routed_client(
+        monkeypatch,
+        module,
+        lambda _url: _FakeResponse(200, {"success": True, "data": {"entries": []}}),
+    )
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "freshplayer"))
+    assert captured[-1] == "玩家 freshplayer 暂无 Quick Play 记录。"
+
+    # 3. Both streams 404 -> PLAYER_NOT_FOUND_NOTE
+    _install_url_routed_client(
+        monkeypatch,
+        module,
+        lambda _url: _FakeResponse(404, {"success": False, "error": {"msg": "No such user!"}}),
+    )
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "ghost"))
+    assert captured[-1] == _EXPECTED_PLAYER_NOT_FOUND_NOTE
+
+    # 4. One stream fails with 502 while the other succeeds -> gracefully returns available stream
+    def partial_responder(url: str):
+        if "/records/zenith/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [_quickplay_entry()]}})
+        return _FakeResponse(502, {"success": False})
+
+    _install_url_routed_client(monkeypatch, module, partial_responder)
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "miinhuyvcl"))
+    assert "高度：3,176.74m (F10)" in str(captured[-1])
+
+    # 5. disconnect gameover reason custom label
+    disconnect_entry = _quickplay_entry(gameoverreason="disconnect")
+    _install_url_routed_client(
+        monkeypatch,
+        module,
+        lambda url: (
+            _FakeResponse(200, {"success": True, "data": {"entries": [disconnect_entry]}})
+            if "/records/zenith/recent" in url
+            else _FakeResponse(200, {"success": True, "data": {"entries": []}})
+        ),
+    )
+    asyncio.run(module.handle_tetq_query(bot, event, module.tetq_matcher, "miinhuyvcl"))
+    assert "死亡原因：因红猪射线摧毁路由器导致消失" in str(captured[-1])
+
+
+def test_at_mention_targets_supported_across_tetr_commands(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("22222", "targetuser")
+
+    # Boundary rule allows direct @mention without whitespace (e.g. tetq@user)
+    assert asyncio.run(
+        module._tetl_arg_boundary_rule(
+            cmd_arg=Message([MessageSegment.at("22222")]),
+            cmd_whitespace=None,
+        )
+    ) is True
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetq_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module.tetl_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module.query_matcher, "finish", fake_finish)
+    monkeypatch.setattr(module.tetrd_matcher, "finish", fake_finish)
+
+    bot = SimpleNamespace(self_id="99999")
+    event = SimpleNamespace(get_user_id=lambda: 12345)  # sender is unbound
+
+    # 1. tetq @bound_user
+    requested: list[str] = []
+
+    def qp_responder(url: str):
+        requested.append(url)
+        if "/records/zenith/recent" in url:
+            return _FakeResponse(200, {"success": True, "data": {"entries": [_quickplay_entry()]}})
+        return _FakeResponse(200, {"success": True, "data": {"entries": []}})
+
+    _install_url_routed_client(monkeypatch, module, qp_responder)
+    asyncio.run(
+        module.handle_tetq_query(
+            bot, event, module.tetq_matcher, Message([MessageSegment.at("22222")])
+        )
+    )
+    assert any("/users/targetuser/records/zenith/recent?limit=1" in u for u in requested)
+    assert "玩家 targetuser 最近在 TETR.IO 的 Quick Play 记录：" in str(captured[-1])
+
+    # 2. tetq#2 @unbound_user -> clear unbound target error
+    asyncio.run(
+        module.handle_tetq_query(
+            bot,
+            event,
+            module.tetq_matcher,
+            Message([MessageSegment.text("#2 "), MessageSegment.at("33333")]),
+        )
+    )
+    assert captured[-1] == "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+    # 3. @all rejected
+    asyncio.run(
+        module.handle_tetq_query(
+            bot, event, module.tetq_matcher, Message([MessageSegment.at("all")])
+        )
+    )
+    assert "不能使用 @全体成员" in str(captured[-1])
+
+    # 4. tetl#1 @bound_user
+    _install_fake_client(
+        monkeypatch,
+        module,
+        [_FakeResponse(200, {"success": True, "data": {"entries": [_victory_entry()]}})],
+    )
+    asyncio.run(
+        module.handle_tetl_query(
+            bot,
+            event,
+            module.tetl_matcher,
+            Message([MessageSegment.text("#1 "), MessageSegment.at("22222")]),
+        )
+    )
+    assert "7 - 1 获胜 （FT7）" in str(captured[-1])
+
+    # 5. tetr @unbound_user & tetrd @unbound_user
+    asyncio.run(
+        module.handle_query(event, module.query_matcher, Message([MessageSegment.at("33333")]))
+    )
+    assert captured[-1] == "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+    asyncio.run(
+        module.handle_tetrd_query(
+            event, module.tetrd_matcher, Message([MessageSegment.at("33333")])
+        )
+    )
+    assert captured[-1] == "❌ 目标用户尚未绑定 TETR.IO 账号。"
+
+
+
 
 
 
