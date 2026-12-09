@@ -2929,6 +2929,17 @@ def test_tetp_edge_cases_hidden_unranked_and_crossed_threshold(tetr_chercher_mod
         == "玩家 newbie 暂未定级，无法查询段位分数线。"
     )
 
+    # 4. Top/bottom boundary padding to at least 6 ranks toward the middle
+    from tetr_chercher.rank_thresholds import _slice_surrounding_ranks
+
+    top_window = [r.rank for r in _slice_surrounding_ranks(snapshot, 0)]
+    assert top_window == ["X+", "X", "U", "SS", "S+", "S"]
+    second_top_window = [r.rank for r in _slice_surrounding_ranks(snapshot, 1)]
+    assert second_top_window == ["X+", "X", "U", "SS", "S+", "S"]
+    bottom_window = [r.rank for r in _slice_surrounding_ranks(snapshot, len(snapshot.ranks) - 1)]
+    assert len(bottom_window) == 6
+    assert bottom_window[-1] == "D"
+
 
 
 

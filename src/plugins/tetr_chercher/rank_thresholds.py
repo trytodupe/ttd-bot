@@ -177,9 +177,17 @@ def _slice_surrounding_ranks(
     center_idx: int,
     *,
     radius: int = RANK_RADIUS,
+    min_count: int = 6,
 ) -> tuple[RankThreshold, ...]:
+    total = len(snapshot.ranks)
     start = max(0, center_idx - radius)
-    end = min(len(snapshot.ranks), center_idx + radius + 1)
+    end = min(total, center_idx + radius + 1)
+    target_size = min(total, min_count)
+    if end - start < target_size:
+        if start == 0:
+            end = target_size
+        elif end == total:
+            start = total - target_size
     return snapshot.ranks[start:end]
 
 
