@@ -2746,6 +2746,191 @@ def test_rank_change_events_and_tr_rd_chart_rendering(
     assert collapsed[0][2] == "SS↔U"
 
 
+# ── Rank Thresholds (tetp) ───────────────────────────────────────────────
+
+
+def _sample_league_ranks_payload() -> dict:
+    return {
+        "success": True,
+        "data": {
+            "data": {
+                "total": 35861,
+                "x+": {"pos": 71, "percentile": 0.002, "tr": 24204.16, "count": 70},
+                "x": {"pos": 358, "percentile": 0.01, "tr": 22956.16, "count": 295},
+                "u": {"pos": 1793, "percentile": 0.05, "tr": 20524.96, "count": 1461},
+                "ss": {"pos": 3944, "percentile": 0.11, "tr": 18321.52, "count": 2152},
+                "s+": {"pos": 7120, "percentile": 0.2, "tr": 16210.40, "count": 3176},
+                "s": {"pos": 11450, "percentile": 0.32, "tr": 14105.88, "count": 4330},
+                "s-": {"pos": 15000, "percentile": 0.42, "tr": 12500.00, "count": 3550},
+                "d+": {"pos": 34000, "percentile": 0.95, "tr": 500.00, "count": 1200},
+                "d": {"pos": 35861, "percentile": 1.0, "tr": 1.46, "count": 879},
+            }
+        },
+    }
+
+
+def test_tetp_matcher_aliases_and_boundary_rule(tetr_chercher_modules):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+    from nonebot.rule import TrieRule
+
+    module, _, _ = tetr_chercher_modules
+
+    tetp_commands = None
+    for checker in module.tetp_matcher.rule.checkers:
+        call = getattr(checker, "call", None)
+        cmds = getattr(call, "cmds", None)
+        if cmds is not None:
+            tetp_commands = {tuple(cmd) for cmd in cmds}
+            break
+
+    assert tetp_commands is not None
+    assert ("tetp",) in tetp_commands
+    assert ("TETP",) in tetp_commands
+    assert ("TtD", "tEtP") in tetp_commands
+
+    assert asyncio.run(module._simple_arg_boundary_rule(cmd_arg=Message(), cmd_whitespace=None)) is True
+    assert asyncio.run(module._simple_arg_boundary_rule(cmd_arg=Message("u"), cmd_whitespace=" ")) is True
+    assert asyncio.run(
+        module._simple_arg_boundary_rule(
+            cmd_arg=Message([MessageSegment.at("22222")]),
+            cmd_whitespace=None,
+        )
+    ) is True
+    assert asyncio.run(module._simple_arg_boundary_rule(cmd_arg=Message("foo"), cmd_whitespace=None)) is False
+
+    cmd_start = next(iter(nonebot.get_driver().config.command_start), "")
+    event = SimpleNamespace(
+        get_type=lambda: "message",
+        get_message=lambda: Message(f"{cmd_start}tetp u"),
+    )
+    parsed = TrieRule.get_value(SimpleNamespace(), event, {})
+    assert parsed["command"] == ("tetp",)
+    assert parsed["command_arg"].extract_plain_text() == "u"
+
+
+def test_tetp_player_rank_progress_exact_template_and_cache(
+    tetr_chercher_modules, tmp_path, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+
+    module, storage, _ = tetr_chercher_modules
+    module.user_storage = storage.UserStorage(tmp_path / "bindings.json")
+    module.user_storage.add_user("12345", "fluctuate")
+    module.user_storage.add_user("22222", "topplayer")
+    module._LEAGUE_RANKS_CACHE = None
+
+    ranks_calls = 0
+
+    def responder(url: str):
+        nonlocal ranks_calls
+        if "/labs/league_ranks" in url:
+            ranks_calls += 1
+            return _FakeResponse(200, _sample_league_ranks_payload())
+        if "/users/fluctuate/summaries" in url:
+            return _FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": {
+                        "40l": {"record": {"user": {"username": "fluctuate"}}},
+                        "league": {"tr": 20636.98, "rank": "u", "gamesplayed": 50},
+                    },
+                },
+            )
+        if "/users/topplayer/summaries" in url:
+            return _FakeResponse(
+                200,
+                {
+                    "success": True,
+                    "data": {
+                        "40l": {"record": {"user": {"username": "topplayer"}}},
+                        "league": {"tr": 24516.56, "rank": "x+", "gamesplayed": 100},
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected url: {url}")
+
+    _install_url_routed_client(monkeypatch, module, responder)
+
+    captured: list[object] = []
+
+    async def fake_finish(message=None, **kwargs):
+        captured.append(message)
+
+    monkeypatch.setattr(module.tetp_matcher, "finish", fake_finish)
+    event = SimpleNamespace(get_user_id=lambda: 12345)
+
+    # 1. Bound player query -> exact mobile-friendly output without parentheses around next rank
+    asyncio.run(module.handle_tetp_query(event, module.tetp_matcher, ""))
+    expected = (
+        "fluctuate 段位线（U · 20,636.98 TR）\n"
+        "\n"
+        "X+：24,204.16 TR (#71)\n"
+        "X：22,956.16 TR (#358)\n"
+        "▶ U：20,524.96 TR (#1,793)\n"
+        "SS：18,321.52 TR (#3,944)\n"
+        "S+：16,210.40 TR (#7,120)\n"
+        "S：14,105.88 TR (#11,450)\n"
+        "\n"
+        "您离下一段位 X 还差 2,319.18 TR\n"
+        "高出当前 U 线 +112.02 TR"
+    )
+    assert captured[-1] == expected
+    assert ranks_calls == 1
+
+    # 2. @mention X+ player -> hits league_ranks TTL cache (ranks_calls stays 1)
+    asyncio.run(
+        module.handle_tetp_query(
+            event, module.tetp_matcher, Message([MessageSegment.at("22222")])
+        )
+    )
+    assert "您已达到最高段位 X+！" in str(captured[-1])
+    assert "高出当前 X+ 线 +312.40 TR" in str(captured[-1])
+    assert ranks_calls == 1
+
+    # 3. Direct rank lookup `tetp u` -> no personal footer
+    asyncio.run(module.handle_tetp_query(event, module.tetp_matcher, "u"))
+    rank_only_text = str(captured[-1])
+    assert rank_only_text.startswith("U 段周围段位分数线：\n\n")
+    assert "▶ U：20,524.96 TR (#1,793)" in rank_only_text
+    assert "您离下一段位" not in rank_only_text
+
+
+def test_tetp_edge_cases_hidden_unranked_and_crossed_threshold(tetr_chercher_modules):
+    from tetr_chercher.rank_thresholds import (
+        PlayerRankProgress,
+        format_player_rank_progress,
+        parse_league_ranks,
+    )
+
+    snapshot = parse_league_ranks(_sample_league_ranks_payload()["data"])
+
+    # 1. Hidden rank (rank="z" due to RD >= 100) infers rank from TR
+    hidden = PlayerRankProgress(
+        username="rusty", tr=20600.0, rank=None, gamesplayed=20, hidden_rank=True
+    )
+    hidden_text = format_player_rank_progress(hidden, snapshot)
+    assert "RD 隐藏 · 约 U" in hidden_text
+    assert "您离下一段位 X 还差 2,356.16 TR" in hidden_text
+
+    # 2. Already crossed next rank threshold waiting for next match
+    crossed = PlayerRankProgress(
+        username="ready", tr=23000.0, rank="U", gamesplayed=40, hidden_rank=False
+    )
+    crossed_text = format_player_rank_progress(crossed, snapshot)
+    assert "您已超过下一段位 X 分数线 +43.84 TR" in crossed_text
+
+    # 3. Unranked player
+    unranked = PlayerRankProgress(
+        username="newbie", tr=None, rank=None, gamesplayed=3, hidden_rank=False
+    )
+    assert (
+        format_player_rank_progress(unranked, snapshot)
+        == "玩家 newbie 暂未定级，无法查询段位分数线。"
+    )
+
+
+
 
 
 

@@ -68,6 +68,15 @@ from .query_errors import (
     TetrQueryError,
     format_query_failure,
 )
+from .rank_thresholds import (
+    LeagueRanksSnapshot,
+    PlayerRankProgress,
+    format_player_rank_progress,
+    format_rank_window_only,
+    normalize_rank_name,
+    parse_league_ranks,
+    parse_player_rank_progress,
+)
 from .rd_decay import (
     LeagueRdStatus,
     format_rd_decay_status,
@@ -88,7 +97,7 @@ __plugin_meta__ = PluginMetadata(
         "ttd tetr bind <username> / tetr / ttd tetr / "
         "tetl[#<n>] [username] / tetls[#<n>] [username] / "
         "tetq[#<n>] [username] / tetqs[#<n>] [username] / "
-        "tetrd [username] / teth [username]"
+        "tetp [username|rank] / tetrd [username] / teth [username]"
     ),
     config=Config,
 )
@@ -211,6 +220,26 @@ tetqs_matcher = on_command(
     "tetqs",
     aliases=_command_case_aliases(("tetqs",), ("ttd", "tetqs")) - {("tetqs",)},
     rule=Rule(_tetl_arg_boundary_rule),
+    priority=1,
+    block=True,
+)
+
+async def _simple_arg_boundary_rule(
+    cmd_arg: Message | None = CommandArg(),
+    cmd_whitespace: str | None = CommandWhitespace(),
+) -> bool:
+    if not cmd_arg:
+        return True
+    if cmd_whitespace:
+        return True
+    first_seg = cmd_arg[0] if len(cmd_arg) > 0 else None
+    return first_seg is not None and getattr(first_seg, "type", None) == "at"
+
+
+tetp_matcher = on_command(
+    "tetp",
+    aliases=_command_case_aliases(("tetp",), ("ttd", "tetp")) - {("tetp",)},
+    rule=Rule(_simple_arg_boundary_rule),
     priority=1,
     block=True,
 )
@@ -1022,6 +1051,150 @@ async def fetch_rd_decay_status(username: str) -> LeagueRdStatus:
         ) from exc
 
 
+_LEAGUE_RANKS_CACHE_TTL_SECONDS = 600.0
+_LEAGUE_RANKS_CACHE: tuple[float, LeagueRanksSnapshot] | None = None
+
+
+async def fetch_league_ranks(*, use_cache: bool = True) -> LeagueRanksSnapshot:
+    global _LEAGUE_RANKS_CACHE
+    now_mono = time.monotonic()
+    if use_cache and _LEAGUE_RANKS_CACHE is not None:
+        cached_at, cached_snapshot = _LEAGUE_RANKS_CACHE
+        if now_mono - cached_at < _LEAGUE_RANKS_CACHE_TTL_SECONDS:
+            return cached_snapshot
+
+    url = "https://ch.tetr.io/api/labs/league_ranks"
+    try:
+        async with _borrow_http_client() as client:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                json_data = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+
+        if not isinstance(json_data, dict):
+            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+        if not json_data.get("success"):
+            raise _failure_from_payload(json_data, 200)
+
+        snapshot = parse_league_ranks(json_data.get("data"))
+        _LEAGUE_RANKS_CACHE = (now_mono, snapshot)
+        return snapshot
+    except TetrQueryError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception(f"[Tetrio] league_ranks fetch failed: {exc}")
+        raise TetrQueryError(
+            "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def fetch_player_rank_progress(
+    username: str,
+) -> tuple[PlayerRankProgress, LeagueRanksSnapshot]:
+    clean_name = username.strip().lower()
+    if not clean_name:
+        raise TetrQueryError("invalid_request", "用户名不能为空")
+
+    encoded_name = quote(clean_name, safe="")
+    summary_url = f"https://ch.tetr.io/api/users/{encoded_name}/summaries"
+
+    async def _fetch_summary(client: Any) -> dict[str, Any]:
+        try:
+            resp = await client.get(summary_url)
+            if resp.status_code != 200:
+                raise _failure_from_response(resp)
+            try:
+                summary_json = resp.json()
+            except Exception as exc:
+                raise TetrQueryError(
+                    "invalid_response", "TETR.IO 返回数据无法解析"
+                ) from exc
+            if not isinstance(summary_json, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+            if not summary_json.get("success"):
+                raise _failure_from_payload(summary_json, 200)
+            raw_summary = summary_json.get("data")
+            if not isinstance(raw_summary, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据缺少玩家信息")
+            return raw_summary
+        except TetrQueryError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise TetrQueryError("timeout", "TETR.IO 查询超时，请稍后重试") from exc
+        except httpx.RequestError as exc:
+            raise TetrQueryError("network_error", f"网络连接失败：{exc}") from exc
+        except Exception as exc:
+            logger.exception(f"[Tetrio] tetp summary fetch failed: {exc}")
+            raise TetrQueryError(
+                "unknown_error", f"查询异常：{type(exc).__name__}: {exc}"
+            ) from exc
+
+    async with _borrow_http_client() as shared_client:
+        token = _BATCH_CLIENT.set(shared_client)
+        try:
+            raw_summary, snapshot = await asyncio.gather(
+                _fetch_summary(shared_client),
+                fetch_league_ranks(),
+            )
+        finally:
+            _BATCH_CLIENT.reset(token)
+
+    progress = parse_player_rank_progress(raw_summary, fallback_username=clean_name)
+    return progress, snapshot
+
+
+async def handle_tetp_query(
+    event: MessageEvent,
+    matcher: Any,
+    args: Message | str = "",
+) -> None:
+    uid = str(event.get_user_id())
+    try:
+        arg_name, target_qq = _parse_simple_target_args(args)
+    except TetrQueryError as exc:
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    # Valid TETR.IO usernames are >= 3 chars, so 1-2 char rank keys never collide.
+    direct_rank = normalize_rank_name(arg_name) if (arg_name and not target_qq) else None
+    if direct_rank is not None:
+        try:
+            snapshot = await fetch_league_ranks()
+            await matcher.finish(format_rank_window_only(snapshot, direct_rank))
+        except TetrQueryError as exc:
+            logger.warning(
+                f"[Tetrio] tetp rank query {direct_rank} failed ({exc.kind}): {exc.reason}"
+            )
+            await matcher.finish(format_query_failure(exc))
+        return
+
+    username, err = _resolve_target_username(arg_name, target_qq, uid)
+    if err or not username:
+        await matcher.finish(err or MISSING_BINDING_NOTE)
+        return
+
+    try:
+        progress, snapshot = await fetch_player_rank_progress(username)
+    except TetrQueryError as exc:
+        logger.warning(
+            f"[Tetrio] tetp query {username} failed ({exc.kind}): {exc.reason}"
+        )
+        await matcher.finish(format_query_failure(exc))
+        return
+
+    await matcher.finish(format_player_rank_progress(progress, snapshot))
+    return
+
+
 async def handle_tetrd_query(
     event: MessageEvent,
     matcher: Any,
@@ -1615,6 +1788,11 @@ async def _handle_tetqs(
     args: Message = CommandArg(),
 ) -> None:
     await handle_tetqs_query(bot, event, tetqs_matcher, args)
+
+
+@tetp_matcher.handle()
+async def _handle_tetp(event: MessageEvent, args: Message = CommandArg()) -> None:
+    await handle_tetp_query(event, tetp_matcher, args)
 
 
 @tetrd_matcher.handle()
