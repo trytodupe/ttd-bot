@@ -71,6 +71,9 @@ class RecentQuickPlayRecord:
     peak_rank: float | None
     top_btb: int | None
     top_combo: int | None
+    speedrun: bool = False
+    speedrun_seen: bool = False
+    splits: tuple[int, ...] = ()
 
     @property
     def is_expert(self) -> bool:
@@ -182,6 +185,13 @@ def parse_recent_quickplay_entry(
     raw_finaltime = _optional_float(stats.get("finaltime"))
     duration_ms = round(raw_finaltime) if raw_finaltime is not None and raw_finaltime > 0 else None
 
+    raw_splits = zenith_stats.get("splits")
+    splits: list[int] = []
+    if isinstance(raw_splits, list):
+        for item in raw_splits:
+            ms = _optional_float(item)
+            splits.append(round(ms) if ms is not None and ms > 0 else 0)
+
     return RecentQuickPlayRecord(
         record_id=str(entry.get("_id") or ""),
         replay_id=replay_id,
@@ -206,6 +216,9 @@ def parse_recent_quickplay_entry(
         peak_rank=_optional_float(zenith_stats.get("peakrank")),
         top_btb=_optional_int(stats.get("topbtb")),
         top_combo=_optional_int(stats.get("topcombo")),
+        speedrun=bool(zenith_stats.get("speedrun", False)),
+        speedrun_seen=bool(zenith_stats.get("speedrun_seen", False)),
+        splits=tuple(splits),
     )
 
 
@@ -341,6 +354,42 @@ def _format_detail_stats_line(record: RecentQuickPlayRecord) -> str:
     return " | ".join(items)
 
 
+def _format_speedrun_ms(ms: int) -> str:
+    total_seconds, millis = divmod(ms, 1000)
+    if total_seconds >= 3600:
+        hours, rem = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(rem, 60)
+        return f"{hours}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"{minutes}:{seconds:02d}.{millis:03d}"
+
+
+def _format_speedrun_line(record: RecentQuickPlayRecord) -> str:
+    if not (record.speedrun or record.speedrun_seen):
+        return ""
+
+    # splits[0..8] correspond to cumulative times reaching F2..F10.
+    f10_ms = record.splits[8] if len(record.splits) >= 9 and record.splits[8] > 0 else None
+    if record.speedrun and f10_ms is not None:
+        return f"速通：⚡ {_format_speedrun_ms(f10_ms)}"
+
+    last_floor: int | None = None
+    last_ms: int | None = None
+    for idx, ms in enumerate(record.splits):
+        if ms > 0:
+            last_floor = idx + 2
+            last_ms = ms
+
+    if record.speedrun:
+        if last_floor is not None and last_ms is not None:
+            return f"速通：⚡ 达成（F{last_floor} · {_format_speedrun_ms(last_ms)}）"
+        return "速通：⚡ 达成"
+
+    if last_floor is not None and last_ms is not None:
+        return f"速通：未完成（到达 F{last_floor} · {_format_speedrun_ms(last_ms)}）"
+    return "速通：已触发（未完成）"
+
+
 def format_quickplay_body(record: RecentQuickPlayRecord) -> str:
     summary_lines = [
         line
@@ -348,6 +397,7 @@ def format_quickplay_body(record: RecentQuickPlayRecord) -> str:
             _format_altitude_line(record),
             _format_position_line(record),
             _format_mods_line(record),
+            _format_speedrun_line(record),
             _format_gameover_reason(record.gameover_reason),
         )
         if line

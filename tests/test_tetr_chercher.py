@@ -2520,6 +2520,55 @@ def test_at_mention_targets_supported_across_tetr_commands(
     assert captured[-1] == "❌ 目标用户尚未绑定 TETR.IO 账号。"
 
 
+def test_quickplay_speedrun_timer_formatting(tetr_chercher_modules):
+    from tetr_chercher.quickplay_recent import (
+        format_quickplay_body,
+        parse_recent_quickplay_entry,
+    )
+
+    # 1. Not triggered -> omitted
+    normal_entry = _quickplay_entry()
+    normal_rec = parse_recent_quickplay_entry(normal_entry, "miinhuyvcl")
+    assert "速通：" not in format_quickplay_body(normal_rec)
+
+    # 2. Completed 10F speedrun -> shows exact F10 split time
+    completed_entry = _quickplay_entry()
+    completed_entry["results"]["stats"]["zenith"]["speedrun"] = True
+    completed_entry["results"]["stats"]["zenith"]["speedrun_seen"] = True
+    completed_entry["results"]["stats"]["zenith"]["splits"] = [
+        13467,
+        22933,
+        34467,
+        42097,
+        54325,
+        68483,
+        84083,
+        86867,
+        106033,
+    ]
+    completed_rec = parse_recent_quickplay_entry(completed_entry, "miinhuyvcl")
+    assert "速通：⚡ 1:46.033" in format_quickplay_body(completed_rec)
+
+    # 3. Triggered but dropped out before F10 -> shows furthest reached floor + split
+    dropped_entry = _quickplay_entry(floor=7)
+    dropped_entry["results"]["stats"]["zenith"]["speedrun"] = False
+    dropped_entry["results"]["stats"]["zenith"]["speedrun_seen"] = True
+    dropped_entry["results"]["stats"]["zenith"]["splits"] = [
+        13467,
+        22933,
+        34467,
+        42097,
+        54325,
+        68483,
+        0,
+        0,
+        0,
+    ]
+    dropped_rec = parse_recent_quickplay_entry(dropped_entry, "miinhuyvcl")
+    assert "速通：未完成（到达 F7 · 1:08.483）" in format_quickplay_body(dropped_rec)
+
+
+
 
 
 
