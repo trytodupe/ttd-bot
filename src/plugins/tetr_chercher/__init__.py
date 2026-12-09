@@ -31,9 +31,11 @@ from .config import Config
 from .history_storage import HistoryStorage
 from .league_graph import (
     LeagueFlowData,
+    RankChangeEvent,
     RdHistoryData,
     RdMatchSample,
     TethTarget,
+    build_rank_change_event,
     parse_league_flow,
     parse_teth_args,
     render_league_rd_chart,
@@ -1050,6 +1052,94 @@ async def handle_tetrd_query(
     return
 
 
+async def _fetch_recent_rank_changes(
+    client: Any,
+    encoded_name: str,
+    clean_name: str,
+    *,
+    days: int = 10,
+    now: datetime | None = None,
+) -> tuple[RankChangeEvent, ...]:
+    ref_now = now if now is not None else datetime.now(_RD_DISPLAY_TZ)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=_RD_DISPLAY_TZ)
+    else:
+        ref_now = ref_now.astimezone(_RD_DISPLAY_TZ)
+    cutoff = ref_now - timedelta(days=days)
+
+    events: list[RankChangeEvent] = []
+    seen_ids: set[str] = set()
+    after_cursor: str | None = None
+
+    try:
+        for _page in range(_RD_HISTORY_MAX_PAGES):
+            recent_url = (
+                f"https://ch.tetr.io/api/users/{encoded_name}/records/league/recent"
+                f"?limit={_RD_HISTORY_PAGE_LIMIT}"
+            )
+            if after_cursor:
+                recent_url += f"&after={quote(after_cursor, safe=':')}"
+
+            recent_resp = await client.get(recent_url)
+            if recent_resp.status_code != 200:
+                logger.warning(
+                    f"[Tetrio] teth rank changes recent fetch returned HTTP {recent_resp.status_code}"
+                )
+                break
+            try:
+                recent_json = recent_resp.json()
+            except Exception as exc:
+                logger.warning(f"[Tetrio] teth rank changes parse failed: {exc}")
+                break
+
+            if (
+                not isinstance(recent_json, dict)
+                or not recent_json.get("success")
+                or not isinstance(recent_json.get("data"), dict)
+            ):
+                break
+
+            entries = recent_json["data"].get("entries")
+            if not isinstance(entries, list) or not entries:
+                break
+
+            parsed = parse_recent_league_entries(entries, clean_name)
+            oldest_dt: datetime | None = None
+            for match in parsed:
+                if match.record_id and match.record_id in seen_ids:
+                    continue
+                if match.record_id:
+                    seen_ids.add(match.record_id)
+                match_dt = _parse_iso_ts_for_rd(match.timestamp)
+                if match_dt is None:
+                    continue
+                if oldest_dt is None or match_dt < oldest_dt:
+                    oldest_dt = match_dt
+                event = build_rank_change_event(
+                    timestamp=match_dt,
+                    rank_before=match.self_player.rank_before,
+                    rank_after=match.self_player.rank_after,
+                    tr_after=match.self_player.tr_after,
+                    rd_after=match.self_player.rd_after,
+                )
+                if event is not None:
+                    events.append(event)
+
+            if len(entries) < _RD_HISTORY_PAGE_LIMIT:
+                break
+            if oldest_dt is not None and oldest_dt < cutoff:
+                break
+            after_cursor = _extract_prisecter_cursor(entries[-1])
+            if not after_cursor:
+                break
+    except Exception as exc:
+        logger.warning(f"[Tetrio] teth rank changes fetch degraded for {clean_name}: {exc}")
+        return ()
+
+    events.sort(key=lambda item: item.timestamp)
+    return tuple(events)
+
+
 async def fetch_league_flow(username: str) -> LeagueFlowData:
     clean_name = username.strip().lower()
     if not clean_name:
@@ -1070,12 +1160,23 @@ async def fetch_league_flow(username: str) -> LeagueFlowData:
                     "invalid_response", "TETR.IO 返回数据无法解析"
                 ) from exc
 
-        if not isinstance(json_data, dict):
-            raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
-        if not json_data.get("success"):
-            raise _failure_from_payload(json_data, 200)
+            if not isinstance(json_data, dict):
+                raise TetrQueryError("invalid_response", "TETR.IO 返回数据格式异常")
+            if not json_data.get("success"):
+                raise _failure_from_payload(json_data, 200)
 
-        return parse_league_flow(json_data.get("data"), clean_name)
+            flow = parse_league_flow(json_data.get("data"), clean_name)
+            if not flow.points:
+                return flow
+
+            rank_changes = await _fetch_recent_rank_changes(client, encoded_name, clean_name)
+            if not rank_changes:
+                return flow
+            return LeagueFlowData(
+                username=flow.username,
+                points=flow.points,
+                rank_changes=rank_changes,
+            )
     except TetrQueryError:
         raise
     except httpx.TimeoutException as exc:
@@ -1247,6 +1348,8 @@ async def fetch_rd_history(
                                 timestamp=match_dt,
                                 rd_before=match.self_player.rd_before,
                                 rd_after=match.self_player.rd_after,
+                                rank_before=match.self_player.rank_before,
+                                rank_after=match.self_player.rank_after,
                             )
                         )
 

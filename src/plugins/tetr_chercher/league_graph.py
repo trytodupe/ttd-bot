@@ -22,6 +22,34 @@ _LINE_COLOR = "#A5383B"
 _VS_LINE_COLORS = ("#C23B3B", "#2B6CB0")
 _DECAY_OVERLAY_COLOR = "#E05A5A"
 _DECAY_OVERLAY_ALPHA = 0.14
+_RANK_PROMOTION_COLOR = "#2B8A3E"
+_RANK_DEMOTION_COLOR = "#C94A38"
+_RANK_PLACEMENT_COLOR = "#3B6EA5"
+_RANK_ORDER: dict[str, int] = {
+    rank: idx
+    for idx, rank in enumerate(
+        (
+            "D",
+            "D+",
+            "C-",
+            "C",
+            "C+",
+            "B-",
+            "B",
+            "B+",
+            "A-",
+            "A",
+            "A+",
+            "S-",
+            "S",
+            "S+",
+            "SS",
+            "U",
+            "X",
+            "X+",
+        )
+    )
+}
 _RD_HIDE_THRESHOLD = 100.0
 _RD_GRACE_PERIOD = timedelta(days=7)
 _AXIS_COLOR = "#555555"
@@ -44,6 +72,15 @@ _BUNDLED_FONT_PATH = (
 
 
 @dataclass(frozen=True)
+class RankChangeEvent:
+    timestamp: datetime
+    rank_before: str | None
+    rank_after: str
+    tr_after: float | None = None
+    rd_after: float | None = None
+
+
+@dataclass(frozen=True)
 class LeagueFlowPoint:
     timestamp: datetime
     result_code: int
@@ -55,6 +92,7 @@ class LeagueFlowPoint:
 class LeagueFlowData:
     username: str
     points: tuple[LeagueFlowPoint, ...]
+    rank_changes: tuple[RankChangeEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,6 +113,8 @@ class RdMatchSample:
     timestamp: datetime
     rd_before: float | None
     rd_after: float | None
+    rank_before: str | None = None
+    rank_after: str | None = None
 
 
 @dataclass(frozen=True)
@@ -405,11 +445,199 @@ def _clip_spans_to_range(
     ]
 
 
+def is_rank_promotion(
+    rank_before: str | None,
+    rank_after: str | None,
+) -> bool | None:
+    """Return True for promotion, False for demotion, None for placement/unknown."""
+    if not rank_before or not rank_after:
+        return None
+    before_idx = _RANK_ORDER.get(rank_before.strip().upper())
+    after_idx = _RANK_ORDER.get(rank_after.strip().upper())
+    if before_idx is None or after_idx is None or before_idx == after_idx:
+        return None
+    return after_idx > before_idx
+
+
+def build_rank_change_event(
+    *,
+    timestamp: datetime,
+    rank_before: str | None,
+    rank_after: str | None,
+    tr_after: float | None = None,
+    rd_after: float | None = None,
+) -> RankChangeEvent | None:
+    after_clean = rank_after.strip().upper() if isinstance(rank_after, str) and rank_after.strip() else None
+    if not after_clean or after_clean == "Z":
+        return None
+    before_clean = rank_before.strip().upper() if isinstance(rank_before, str) and rank_before.strip() else None
+    if before_clean == "Z":
+        before_clean = None
+    if before_clean == after_clean:
+        return None
+    return RankChangeEvent(
+        timestamp=timestamp,
+        rank_before=before_clean,
+        rank_after=after_clean,
+        tr_after=tr_after,
+        rd_after=rd_after,
+    )
+
+
+def extract_rank_changes_from_rd_samples(
+    samples: Sequence[RdMatchSample],
+) -> list[RankChangeEvent]:
+    events: list[RankChangeEvent] = []
+    for sample in samples:
+        if sample.rd_after is None:
+            continue
+        event = build_rank_change_event(
+            timestamp=sample.timestamp,
+            rank_before=sample.rank_before,
+            rank_after=sample.rank_after,
+            rd_after=sample.rd_after,
+        )
+        if event is not None:
+            events.append(event)
+    events.sort(key=lambda item: item.timestamp)
+    return events
+
+
+def _format_rank_change_label(event: RankChangeEvent) -> str:
+    promo = is_rank_promotion(event.rank_before, event.rank_after)
+    if promo is True:
+        return f"▲{event.rank_after}"
+    if promo is False:
+        return f"▼{event.rank_after}"
+    if event.rank_before is None:
+        return f"定级 {event.rank_after}"
+    return event.rank_after
+
+
+def _rank_change_marker_style(
+    event: RankChangeEvent,
+    *,
+    line_color: str,
+    single_player: bool,
+) -> tuple[str, str]:
+    promo = is_rank_promotion(event.rank_before, event.rank_after)
+    if promo is True:
+        marker = "^"
+        semantic_color = _RANK_PROMOTION_COLOR
+    elif promo is False:
+        marker = "v"
+        semantic_color = _RANK_DEMOTION_COLOR
+    else:
+        marker = "D"
+        semantic_color = _RANK_PLACEMENT_COLOR
+    color = semantic_color if single_player else line_color
+    return marker, color
+
+
+def _draw_rank_change_markers(
+    ax: Any,
+    markers: Sequence[tuple[datetime, float, RankChangeEvent, str]],
+    *,
+    x_lo: datetime,
+    x_hi: datetime,
+    font_path: Path,
+    single_player: bool,
+) -> int:
+    total_sec = (x_hi - x_lo).total_seconds()
+    if total_sec <= 0:
+        return 0
+
+    visible = [
+        item for item in markers if x_lo <= item[0] <= x_hi
+    ]
+    if not visible:
+        return 0
+
+    visible.sort(key=lambda item: item[0])
+    label_font = _make_font(font_path, 8.8, bold=True)
+    # Candidate vertical point offsets alternate above/below to keep dense badges legible.
+    candidate_offsets = (14, -17, 28, -31, 42, -45)
+    placed_slots: list[tuple[float, int]] = []
+
+    for ts, y_val, event, line_color in visible:
+        marker, accent_color = _rank_change_marker_style(
+            event,
+            line_color=line_color,
+            single_player=single_player,
+        )
+        ax.scatter(
+            [ts],
+            [y_val],
+            marker=marker,
+            s=46,
+            color=accent_color,
+            edgecolors="#FFFFFF",
+            linewidths=1.0,
+            zorder=5,
+        )
+
+        norm_x = (ts - x_lo).total_seconds() / total_sec
+        promo = is_rank_promotion(event.rank_before, event.rank_after)
+        preferred = (
+            candidate_offsets
+            if promo is not False
+            else (-17, 14, -31, 28, -45, 42)
+        )
+        chosen_offset = preferred[0]
+        for offset in preferred:
+            conflict = any(
+                abs(norm_x - prev_x) < 0.095 and prev_offset == offset
+                for prev_x, prev_offset in placed_slots
+            )
+            if not conflict:
+                chosen_offset = offset
+                break
+        placed_slots.append((norm_x, chosen_offset))
+
+        va = "bottom" if chosen_offset > 0 else "top"
+        ha = "center"
+        if norm_x < 0.06:
+            ha = "left"
+        elif norm_x > 0.94:
+            ha = "right"
+
+        ax.annotate(
+            _format_rank_change_label(event),
+            xy=(ts, y_val),
+            xytext=(0, chosen_offset),
+            textcoords="offset points",
+            ha=ha,
+            va=va,
+            color=accent_color,
+            fontproperties=label_font,
+            bbox={
+                "boxstyle": "round,pad=0.22,rounding_size=0.25",
+                "facecolor": "#FFFFFF",
+                "edgecolor": accent_color,
+                "linewidth": 0.9,
+                "alpha": 0.92,
+            },
+            arrowprops={
+                "arrowstyle": "-",
+                "color": accent_color,
+                "linewidth": 0.8,
+                "alpha": 0.75,
+                "shrinkA": 0,
+                "shrinkB": 3.5,
+            },
+            zorder=6,
+            annotation_clip=True,
+        )
+
+    return len(visible)
+
+
 def _plot_tr_panel(
     ax: Any,
     series: Sequence[tuple[str, Sequence[LeagueFlowPoint], str]],
     *,
     decay_spans_per_player: Sequence[Sequence[tuple[datetime, datetime]]],
+    rank_changes_per_player: Sequence[Sequence[RankChangeEvent]] = (),
     single_player: bool,
     font_path: Path,
     panel_title: str,
@@ -503,14 +731,33 @@ def _plot_tr_panel(
             )
             drew_decay = True
 
+    rank_markers: list[tuple[datetime, float, RankChangeEvent, str]] = []
+    for idx, _name, _pts, color in non_empty:
+        if idx < len(rank_changes_per_player):
+            for event in rank_changes_per_player[idx]:
+                if event.tr_after is not None and x_lo <= event.timestamp <= x_hi:
+                    rank_markers.append((event.timestamp, event.tr_after, event, color))
+                    all_ys.append(event.tr_after)
+
     y_min = min(all_ys)
     y_max = max(all_ys)
     y_span = y_max - y_min
     if y_span < 1.0:
         pad_y = 200.0
     else:
-        pad_y = max(y_span * 0.12, 50.0)
+        pad_ratio = 0.20 if rank_markers else 0.12
+        pad_y = max(y_span * pad_ratio, 50.0)
     ax.set_ylim(max(0.0, y_min - pad_y), y_max + pad_y)
+
+    if rank_markers:
+        _draw_rank_change_markers(
+            ax,
+            rank_markers,
+            x_lo=x_lo,
+            x_hi=x_hi,
+            font_path=font_path,
+            single_player=single_player,
+        )
 
     ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"{int(round(value)):,}"))
@@ -566,6 +813,7 @@ def render_league_tr_chart(
         _compute_flow_decay_spans(flow.points, now=ref_now)
         for flow in flow_list
     ]
+    rank_changes_per_player = [flow.rank_changes for flow in flow_list]
 
     # Pure OO Figure + FigureCanvasAgg avoids mutating global pyplot state.
     fig = Figure(figsize=(11.0, 9.6), dpi=150, facecolor="#FFFFFF")
@@ -605,6 +853,7 @@ def render_league_tr_chart(
         ax_recent,
         recent_series,
         decay_spans_per_player=decay_spans_per_player,
+        rank_changes_per_player=rank_changes_per_player,
         single_player=single_player,
         font_path=resolved_font,
         panel_title=f"近 {recent_days} 天",
@@ -615,6 +864,7 @@ def render_league_tr_chart(
         ax_season,
         season_series,
         decay_spans_per_player=decay_spans_per_player,
+        rank_changes_per_player=rank_changes_per_player,
         single_player=single_player,
         font_path=resolved_font,
         panel_title="S2 赛季整体",
@@ -1058,15 +1308,35 @@ def render_league_rd_chart(
             )
 
     pad_x = timedelta(hours=6)
-    ax.set_xlim(window_start - pad_x, ref_now + pad_x)
+    x_lo = window_start - pad_x
+    x_hi = ref_now + pad_x
+    ax.set_xlim(x_lo, x_hi)
+
+    rd_rank_markers: list[tuple[datetime, float, RankChangeEvent, str]] = []
+    for history, color in zip(history_list, colors):
+        for event in extract_rank_changes_from_rd_samples(history.matches):
+            if event.rd_after is not None and window_start <= event.timestamp <= ref_now:
+                rd_rank_markers.append((event.timestamp, event.rd_after, event, color))
+                all_ys.append(event.rd_after)
 
     y_min = min(all_ys)
     y_max = max(all_ys)
     y_span = y_max - y_min
-    pad_y = 4.0 if y_span < 1.0 else max(y_span * 0.14, 2.0)
+    pad_ratio = 0.22 if rd_rank_markers else 0.14
+    pad_y = 4.0 if y_span < 1.0 else max(y_span * pad_ratio, 2.0)
     y_low = max(0.0, y_min - pad_y)
     y_high = y_max + pad_y
     ax.set_ylim(y_low, y_high)
+
+    if rd_rank_markers:
+        _draw_rank_change_markers(
+            ax,
+            rd_rank_markers,
+            x_lo=x_lo,
+            x_hi=x_hi,
+            font_path=resolved_font,
+            single_player=len(history_list) == 1,
+        )
 
     # Show RD = 100 hidden-rank threshold when within visible range.
     if y_low <= _RD_HIDE_THRESHOLD <= y_high:

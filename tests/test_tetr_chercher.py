@@ -1743,10 +1743,16 @@ def test_handle_teth_vs_flow_and_at_resolution(
         },
     }
     payload_empty = {"success": True, "data": {"startTime": 0, "points": []}}
-    _install_fake_client(
+    _install_url_routed_client(
         monkeypatch,
         module,
-        [_FakeResponse(200, payload_alice), _FakeResponse(200, payload_empty)],
+        lambda url: (
+            _FakeResponse(200, payload_alice)
+            if "/labs/leagueflow/alice" in url
+            else _FakeResponse(200, payload_empty)
+            if "/labs/leagueflow/bob" in url
+            else _FakeResponse(200, {"success": True, "data": {"entries": []}})
+        ),
     )
     asyncio.run(
         module.handle_teth_query(
@@ -2566,6 +2572,165 @@ def test_quickplay_speedrun_timer_formatting(tetr_chercher_modules):
     ]
     dropped_rec = parse_recent_quickplay_entry(dropped_entry, "miinhuyvcl")
     assert "速通：未完成（到达 F7 · 1:08.483）" in format_quickplay_body(dropped_rec)
+
+
+def test_rank_change_events_and_tr_rd_chart_rendering(
+    tetr_chercher_modules, monkeypatch
+):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tetr_chercher import league_graph
+
+    module, _, _ = tetr_chercher_modules
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1. Promotion / demotion / placement / unchanged classification
+    assert league_graph.is_rank_promotion("SS", "U") is True
+    assert league_graph.is_rank_promotion("U", "SS") is False
+    assert league_graph.is_rank_promotion(None, "S+") is None
+    assert league_graph.is_rank_promotion("U", "U") is None
+
+    t1 = datetime(2026, 12, 8, 12, 0, tzinfo=tz)
+    t2 = datetime(2026, 12, 8, 13, 0, tzinfo=tz)
+    t3 = datetime(2026, 12, 9, 14, 0, tzinfo=tz)
+    now = datetime(2026, 12, 10, 2, 0, tzinfo=tz)
+
+    assert (
+        league_graph.build_rank_change_event(
+            timestamp=t1, rank_before="U", rank_after="U", tr_after=21000.0
+        )
+        is None
+    )
+    promo_evt = league_graph.build_rank_change_event(
+        timestamp=t1, rank_before="SS", rank_after="U", tr_after=20850.0, rd_after=72.0
+    )
+    demo_evt = league_graph.build_rank_change_event(
+        timestamp=t2, rank_before="U", rank_after="SS", tr_after=20620.0, rd_after=70.5
+    )
+    place_evt = league_graph.build_rank_change_event(
+        timestamp=t3, rank_before=None, rank_after="S+", tr_after=18500.0, rd_after=95.0
+    )
+    assert promo_evt is not None
+    assert demo_evt is not None
+    assert place_evt is not None
+    assert league_graph._format_rank_change_label(promo_evt) == "▲U"
+    assert league_graph._format_rank_change_label(demo_evt) == "▼SS"
+    assert league_graph._format_rank_change_label(place_evt) == "定级 S+"
+
+    # 2. TR chart (single + vs) renders valid PNGs with dense rank-change markers
+    flow_a = league_graph.LeagueFlowData(
+        username="alice",
+        points=(
+            league_graph.LeagueFlowPoint(timestamp=t1, result_code=1, tr=20850.0),
+            league_graph.LeagueFlowPoint(timestamp=t2, result_code=2, tr=20620.0),
+            league_graph.LeagueFlowPoint(timestamp=t3, result_code=1, tr=20900.0),
+        ),
+        rank_changes=(promo_evt, demo_evt),
+    )
+    flow_b = league_graph.LeagueFlowData(
+        username="bob",
+        points=(
+            league_graph.LeagueFlowPoint(timestamp=t1, result_code=1, tr=18200.0),
+            league_graph.LeagueFlowPoint(timestamp=t3, result_code=1, tr=18500.0),
+        ),
+        rank_changes=(place_evt,),
+    )
+    png_tr_single = league_graph.render_league_tr_chart(flow_a, now=now)
+    png_tr_vs = league_graph.render_league_tr_chart([flow_a, flow_b], now=now)
+    assert png_tr_single.startswith(b"\x89PNG\r\n\x1a\n")
+    assert png_tr_vs.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 3. RD chart (single + vs) renders valid PNGs with rank-change markers from RdMatchSample
+    rd_hist_a = league_graph.RdHistoryData(
+        username="alice",
+        current_rd=68.0,
+        decaying=False,
+        gamesplayed=20,
+        matches=(
+            league_graph.RdMatchSample(t1, 74.0, 72.0, rank_before="SS", rank_after="U"),
+            league_graph.RdMatchSample(t2, 72.0, 70.5, rank_before="U", rank_after="SS"),
+        ),
+    )
+    rd_hist_b = league_graph.RdHistoryData(
+        username="bob",
+        current_rd=95.0,
+        decaying=False,
+        gamesplayed=10,
+        matches=(
+            league_graph.RdMatchSample(t3, 105.0, 95.0, rank_before=None, rank_after="S+"),
+        ),
+    )
+    extracted = league_graph.extract_rank_changes_from_rd_samples(rd_hist_a.matches)
+    assert [e.rank_after for e in extracted] == ["U", "SS"]
+    png_rd_single = league_graph.render_league_rd_chart(rd_hist_a, now=now)
+    png_rd_vs = league_graph.render_league_rd_chart([rd_hist_a, rd_hist_b], now=now)
+    assert png_rd_single.startswith(b"\x89PNG\r\n\x1a\n")
+    assert png_rd_vs.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 4. fetch_league_flow enriches rank_changes and degrades cleanly when recent fails
+    flow_payload = {
+        "success": True,
+        "data": {
+            "startTime": 1765166400000,
+            "points": [[0, 1, 20850.0, 20700.0]],
+        },
+    }
+    recent_payload = {
+        "success": True,
+        "data": {
+            "entries": [
+                {
+                    "_id": "m_promo",
+                    "ts": "2026-12-08T04:00:00.000Z",
+                    "results": {
+                        "leaderboard": [
+                            {"id": "u1", "username": "alice", "wins": 7, "stats": {}},
+                            {"id": "u2", "username": "bob", "wins": 3, "stats": {}},
+                        ]
+                    },
+                    "extras": {
+                        "result": "victory",
+                        "league": {
+                            "u1": [
+                                {"tr": 20700.0, "rd": 74.0, "rank": "ss"},
+                                {"tr": 20850.0, "rd": 72.0, "rank": "u"},
+                            ],
+                            "u2": [
+                                {"tr": 20800.0, "rd": 60.0, "rank": "u"},
+                                {"tr": 20700.0, "rd": 60.0, "rank": "ss"},
+                            ],
+                        },
+                    },
+                }
+            ]
+        },
+    }
+
+    def ok_responder(url: str):
+        if "/labs/leagueflow/" in url:
+            return _FakeResponse(200, flow_payload)
+        if "/records/league/recent" in url:
+            return _FakeResponse(200, recent_payload)
+        raise AssertionError(f"Unexpected url: {url}")
+
+    _install_url_routed_client(monkeypatch, module, ok_responder)
+    enriched = asyncio.run(module.fetch_league_flow("alice"))
+    assert len(enriched.rank_changes) == 1
+    assert enriched.rank_changes[0].rank_before == "SS"
+    assert enriched.rank_changes[0].rank_after == "U"
+    assert enriched.rank_changes[0].tr_after == 20850.0
+
+    def degraded_responder(url: str):
+        if "/labs/leagueflow/" in url:
+            return _FakeResponse(200, flow_payload)
+        return _FakeResponse(502, {"success": False})
+
+    _install_url_routed_client(monkeypatch, module, degraded_responder)
+    degraded = asyncio.run(module.fetch_league_flow("alice"))
+    assert len(degraded.points) == 1
+    assert degraded.rank_changes == ()
+
 
 
 
