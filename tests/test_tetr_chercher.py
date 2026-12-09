@@ -2731,6 +2731,20 @@ def test_rank_change_events_and_tr_rd_chart_rendering(
     assert len(degraded.points) == 1
     assert degraded.rank_changes == ()
 
+    # 5. Dense yo-yo transitions within a tight x window collapse into a single badge
+    yoyo_markers = [
+        (datetime(2026, 12, 8, 12, 0, tzinfo=tz), 20850.0, promo_evt, "#A5383B"),
+        (datetime(2026, 12, 8, 12, 10, tzinfo=tz), 20620.0, demo_evt, "#A5383B"),
+        (datetime(2026, 12, 8, 12, 20, tzinfo=tz), 20860.0, promo_evt, "#A5383B"),
+        (datetime(2026, 12, 8, 12, 30, tzinfo=tz), 20610.0, demo_evt, "#A5383B"),
+    ]
+    collapsed = league_graph._collapse_dense_rank_markers(
+        yoyo_markers,
+        total_sec=86400.0 * 30,
+    )
+    assert len(collapsed) == 1
+    assert collapsed[0][2] == "SS↔U"
+
 
 
 

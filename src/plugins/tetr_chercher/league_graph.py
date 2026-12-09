@@ -534,6 +534,77 @@ def _rank_change_marker_style(
     return marker, color
 
 
+def _collapse_dense_rank_markers(
+    markers: Sequence[tuple[datetime, float, RankChangeEvent, str]],
+    *,
+    total_sec: float,
+    min_norm_gap: float = 0.045,
+) -> list[tuple[datetime, float, str, str, str]]:
+    """Merge yo-yo rank changes that fall within a tiny x-distance per player.
+
+    Returns tuples of (timestamp, y_val, label, marker_shape, accent_color)
+    where accent_color is None-free (resolved later or kept per player).
+    """
+    # Group by line_color (player) so vs-mode players never merge into each other.
+    by_player: dict[str, list[tuple[datetime, float, RankChangeEvent]]] = {}
+    for ts, y_val, event, line_color in markers:
+        by_player.setdefault(line_color, []).append((ts, y_val, event))
+
+    collapsed: list[tuple[datetime, float, str, str, str]] = []
+    for line_color, items in by_player.items():
+        items.sort(key=lambda item: item[0])
+        clusters: list[list[tuple[datetime, float, RankChangeEvent]]] = []
+        for item in items:
+            if not clusters:
+                clusters.append([item])
+                continue
+            prev_ts = clusters[-1][-1][0]
+            if (item[0] - prev_ts).total_seconds() / total_sec < min_norm_gap:
+                clusters[-1].append(item)
+            else:
+                clusters.append([item])
+
+        for cluster in clusters:
+            if len(cluster) == 1:
+                ts, y_val, event = cluster[0]
+                label = _format_rank_change_label(event)
+                promo = is_rank_promotion(event.rank_before, event.rank_after)
+                shape = "^" if promo is True else ("v" if promo is False else "D")
+                collapsed.append((ts, y_val, label, shape, line_color))
+                continue
+
+            # Multiple rank transitions at virtually the same x position:
+            # summarize net direction or yo-yo boundary with a single crisp badge.
+            first_before = cluster[0][2].rank_before
+            last_ts, last_y, last_event = cluster[-1]
+            last_after = last_event.rank_after
+
+            if first_before and first_before != last_after:
+                promo = is_rank_promotion(first_before, last_after)
+                if promo is True:
+                    collapsed.append((last_ts, last_y, f"▲{last_after}", "^", line_color))
+                elif promo is False:
+                    collapsed.append((last_ts, last_y, f"▼{last_after}", "v", line_color))
+                else:
+                    collapsed.append((last_ts, last_y, last_after, "D", line_color))
+            else:
+                # Yo-yo returned to starting rank (e.g. U -> SS -> U): show compact pair.
+                ranks_seen: list[str] = []
+                for _ts, _y, evt in cluster:
+                    for r in (evt.rank_before, evt.rank_after):
+                        if r and r not in ranks_seen:
+                            ranks_seen.append(r)
+                ranks_seen.sort(key=lambda r: _RANK_ORDER.get(r, -1))
+                if len(ranks_seen) >= 2:
+                    pair_label = f"{ranks_seen[0]}↔{ranks_seen[-1]}"
+                else:
+                    pair_label = last_after
+                collapsed.append((last_ts, last_y, pair_label, "D", line_color))
+
+    collapsed.sort(key=lambda item: item[0])
+    return collapsed
+
+
 def _draw_rank_change_markers(
     ax: Any,
     markers: Sequence[tuple[datetime, float, RankChangeEvent, str]],
@@ -553,23 +624,28 @@ def _draw_rank_change_markers(
     if not visible:
         return 0
 
-    visible.sort(key=lambda item: item[0])
-    label_font = _make_font(font_path, 8.8, bold=True)
-    # Candidate vertical point offsets alternate above/below to keep dense badges legible.
-    candidate_offsets = (14, -17, 28, -31, 42, -45)
+    y_lo, y_hi = ax.get_ylim()
+    y_span = y_hi - y_lo
+    collapsed = _collapse_dense_rank_markers(visible, total_sec=total_sec)
+    label_font = _make_font(font_path, 8.5, bold=True)
     placed_slots: list[tuple[float, int]] = []
 
-    for ts, y_val, event, line_color in visible:
-        marker, accent_color = _rank_change_marker_style(
-            event,
-            line_color=line_color,
-            single_player=single_player,
-        )
+    for ts, y_val, label, shape, line_color in collapsed:
+        if single_player:
+            if shape == "^":
+                accent_color = _RANK_PROMOTION_COLOR
+            elif shape == "v":
+                accent_color = _RANK_DEMOTION_COLOR
+            else:
+                accent_color = _RANK_PLACEMENT_COLOR
+        else:
+            accent_color = line_color
+
         ax.scatter(
             [ts],
             [y_val],
-            marker=marker,
-            s=46,
+            marker=shape,
+            s=42,
             color=accent_color,
             edgecolors="#FFFFFF",
             linewidths=1.0,
@@ -577,16 +653,22 @@ def _draw_rank_change_markers(
         )
 
         norm_x = (ts - x_lo).total_seconds() / total_sec
-        promo = is_rank_promotion(event.rank_before, event.rank_after)
-        preferred = (
-            candidate_offsets
-            if promo is not False
-            else (-17, 14, -31, 28, -45, 42)
-        )
+        norm_y = (y_val - y_lo) / y_span if y_span > 0 else 0.5
+
+        # Keep badges strictly inside the axes frame (never colliding with panel title).
+        if norm_y > 0.72:
+            preferred = (-15, -29)
+        elif norm_y < 0.25:
+            preferred = (14, 28)
+        elif shape == "v":
+            preferred = (-15, 14, -29, 28)
+        else:
+            preferred = (14, -15, 28, -29)
+
         chosen_offset = preferred[0]
         for offset in preferred:
             conflict = any(
-                abs(norm_x - prev_x) < 0.095 and prev_offset == offset
+                abs(norm_x - prev_x) < 0.085 and prev_offset == offset
                 for prev_x, prev_offset in placed_slots
             )
             if not conflict:
@@ -596,13 +678,13 @@ def _draw_rank_change_markers(
 
         va = "bottom" if chosen_offset > 0 else "top"
         ha = "center"
-        if norm_x < 0.06:
+        if norm_x < 0.07:
             ha = "left"
-        elif norm_x > 0.94:
+        elif norm_x > 0.93:
             ha = "right"
 
         ax.annotate(
-            _format_rank_change_label(event),
+            label,
             xy=(ts, y_val),
             xytext=(0, chosen_offset),
             textcoords="offset points",
@@ -611,7 +693,7 @@ def _draw_rank_change_markers(
             color=accent_color,
             fontproperties=label_font,
             bbox={
-                "boxstyle": "round,pad=0.22,rounding_size=0.25",
+                "boxstyle": "round,pad=0.2,rounding_size=0.25",
                 "facecolor": "#FFFFFF",
                 "edgecolor": accent_color,
                 "linewidth": 0.9,
@@ -629,7 +711,7 @@ def _draw_rank_change_markers(
             annotation_clip=True,
         )
 
-    return len(visible)
+    return len(collapsed)
 
 
 def _plot_tr_panel(
